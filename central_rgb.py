@@ -1885,7 +1885,10 @@ class DeviceArt(tk.Canvas):
 
 
 class DeviceCard(SmoothFrame):
-    def __init__(self, master, key, tname, name, leds, enabled, on_toggle, on_edit):
+    """One device: its lights on/off switch, Customize, and a live preview. A device another app controls shows
+    that instead, with the switch disabled (Central RGB doesn't touch it)."""
+
+    def __init__(self, master, key, tname, name, leds, enabled, on_toggle, on_edit, released=False):
         super().__init__(master, fg_color=P["CARD"], corner_radius=8)
         accent_bar(self)
         self.key = key
@@ -1901,11 +1904,22 @@ class DeviceCard(SmoothFrame):
         info = ctk.CTkFrame(top, fg_color="transparent")
         info.pack(side="left", fill="x", expand=True, padx=(4, 0))
         ctk.CTkLabel(info, text=name, font=F(13, "bold"), text_color=P["TEXT"], anchor="w").pack(fill="x")
-        ctk.CTkLabel(info, text=f"{tname} · {leds} LEDs", font=F(11), text_color=P["FAINT"], anchor="w").pack(fill="x")
-        if enabled:
-            self.switch.select()
+        self.sub = ctk.CTkLabel(info, text="", font=F(11), text_color=P["FAINT"], anchor="w")
+        self.sub.pack(fill="x")
+        self.base_sub = f"{tname} · {leds} LEDs"
         self.strip = LedStrip(self, n=max(1, min(leds, 32)), height=20)
         self.strip.pack(fill="x", padx=8, pady=(0, 8))
+        self.set_state(enabled, released)
+
+    def set_state(self, lit, released):
+        """lit: the switch (lights on/off). released: another app controls the device."""
+        self.released = released
+        self.switch.configure(state="disabled" if released else "normal")
+        self.switch.select() if lit and not released else self.switch.deselect()
+        if released:
+            self.sub.configure(text="Another app controls it", text_color=INFO)
+        else:
+            self.sub.configure(text=self.base_sub + ("" if lit else " · lights off"), text_color=P["FAINT"])
 
 
 class FanCard(SmoothFrame):
@@ -2211,6 +2225,14 @@ class App(ctk.CTk):
         self.manager = eng.OpenRGBManager(self.settings, self.log)
         self.engine = eng.LightingEngine(self.log, on_disconnect=lambda: self.q.put(("disconnected",)))
         self.engine.set_excluded(self.settings["excluded"])
+        self.engine.set_off(self.settings.data.get("off_devices", []))
+        if not self.settings.data.get("handover_v1"):   # devices switched off before: their app is kept now too
+            allowed = set(self.settings.data.get("allowed_apps", []))
+            for k in self.settings["excluded"]:
+                allowed |= set(eng.apps_for_device(k.split("|", 1)[0]))
+            self.settings.data["allowed_apps"] = sorted(allowed)
+            self.settings["handover_v1"] = True
+        eng.ALLOWED_APPS = set(self.settings.data.get("allowed_apps", []))
         self.engine.set_overrides(self.settings.data.get("device_overrides", {}))
         self.editor, self.editor_key, self.sysinfo = None, None, []
         self.engine.state.update(self.settings["state"])
@@ -3172,7 +3194,7 @@ class App(ctk.CTk):
 
     # ---------------------------------------------------------------- Devices
     def _page_devices(self, p):
-        h = self.header(p, "Devices", "Every RGB device OpenRGB found. Switch one off to leave it out.")
+        h = self.header(p, "Devices", "Every RGB device OpenRGB found. Switch one off to turn its lights off.")
         yield
         bar = ctk.CTkFrame(p, fg_color="transparent")
         yield
@@ -3229,13 +3251,15 @@ class App(ctk.CTk):
             c.destroy()
         self.device_cards = []
         excluded = set(self.settings["excluded"])
+        off = set(self.settings.data.get("off_devices", []))
         if rows:
             self.dev_empty.grid_remove()
         else:
             self.dev_empty.configure(text="No RGB devices found yet. Settings → System check shows what's needed.")
             self.dev_empty.grid()
         for i, (key, t, name, leds) in enumerate(rows):
-            c = DeviceCard(self.dev_area, key, t, name, leds, key not in excluded, self._toggle_device, self._open_device)
+            c = DeviceCard(self.dev_area, key, t, name, leds, key not in off, self._toggle_device, self._open_device,
+                           released=key in excluded)
             if key in self.settings.data.get("device_overrides", {}):
                 c.edit_btn.configure(text="Custom ✓")
             c.switch.configure(progress_color=self.accent)
@@ -3328,7 +3352,30 @@ class App(ctk.CTk):
         right.grid(row=0, column=1, sticky="nsew")
         cur = self.settings.data.get("device_overrides", {}).get(key)
         state = dict(cur or self._current_state())
-        self.caption(right, "Lighting for this device").pack(fill="x", padx=20, pady=(14, 8))
+        apps = eng.apps_for_device(info["name"], info.get("vendor", ""))
+        app_name = " / ".join(apps) if apps else "its own app"
+        self.caption(right, "Who controls it").pack(fill="x", padx=20, pady=(14, 8))
+        who = PillSwitcher(right, values=["Central RGB", "Another app"], height=32, font=F(13),
+                           selected_color=self.accent,
+                           command=lambda v: (self.set_device_controller(key, v == "Another app", info["name"],
+                                                                         info.get("vendor", "")),
+                                              who_note.configure(text=who_text(v == "Another app"))))
+        who.pack(fill="x", padx=20)
+        released = key in set(self.settings["excluded"])
+        who.set("Another app" if released else "Central RGB")
+        self.accent_widgets.append(("seg", who))
+
+        def who_text(other):
+            if other:
+                return (f"Central RGB leaves this device alone and keeps {app_name} running for it. If its "
+                        f"lighting doesn't come back right away, restart {app_name} or unplug and replug it.")
+            return f"Central RGB sets its lighting. {app_name} would fight it, so Close them closes it."
+        who_note = self.label(right, who_text(released), 11, color=P["FAINT"], anchor="w", justify="left",
+                              wraplength=260)
+        who_note.pack(fill="x", padx=20, pady=(6, 0))
+        right.bind("<Configure>", lambda e=None: who_note.configure(
+            wraplength=max(200, right.winfo_width() - 48)), add="+")
+        self.caption(right, "Lighting for this device").pack(fill="x", padx=20, pady=(18, 8))
         mode = PillSwitcher(right, values=["Follow all devices", "Custom"], height=32, font=F(13), corner_radius=6,
                                       fg_color=P["CARD2"], unselected_color=P["CARD2"], unselected_hover_color=P["BTN_HOVER"],
                                       selected_color=self.accent, selected_hover_color=self.accent, text_color=P["TEXT"])
@@ -3436,7 +3483,7 @@ class App(ctk.CTk):
         self._check_missing()
 
     def _update_dev_summary(self):
-        ex = set(self.settings["excluded"])
+        ex = set(self.settings["excluded"]) | set(self.settings.data.get("off_devices", []))
         on = sum(1 for r in self.device_rows if r[0] not in ex)
         self.dev_summary.configure(text=f"{on} of {len(self.device_rows)} active · {sum(r[3] for r in self.device_rows)} LEDs")
 
@@ -4718,7 +4765,7 @@ class App(ctk.CTk):
                     if isinstance(tile, EffectTile):
                         draw(tile, name, self.color, 100, 50, tile.n, every=TILE_EVERY, phase=i)
         elif page == "Devices":
-            ex = set(self.settings["excluded"])           # read once per frame, not once per card
+            ex = set(self.settings["excluded"]) | set(self.settings.data.get("off_devices", []))  # once per frame
             overrides = self.settings.data.get("device_overrides", {})
             base = self.settings["state"]
             for i, card in enumerate(self.device_cards):
@@ -5186,21 +5233,61 @@ class App(ctk.CTk):
                 self.log(f"  {t}: {name} ({leds} LEDs)", "info")
 
     def _toggle_device(self, key, on):
-        ex = set(self.settings["excluded"])
-        (ex.discard if on else ex.add)(key)
-        self._apply_exclusions(ex)
+        """The switch on a device card: its lights on or off."""
+        off = set(self.settings.data.get("off_devices", []))
+        (off.discard if on else off.add)(key)
+        self._apply_off(off)
+        card = next((c for c in self.device_cards if c.key == key), None)
+        if card is not None:
+            card.set_state(on, card.released)
 
     def _set_all_devices(self, on):
-        ex = set(self.settings["excluded"])
+        off = set(self.settings.data.get("off_devices", []))
         keys = {r[0] for r in self.device_rows}
-        self._apply_exclusions(ex - keys if on else ex | keys)
+        self._apply_off(off - keys if on else off | keys)
         for c in self.device_cards:
-            c.switch.select() if on else c.switch.deselect()
+            c.set_state(on, c.released)
+
+    def _apply_off(self, off):
+        self.settings["off_devices"] = sorted(off)
+        self.engine.set_off(off)
+        if self.connected:
+            self.engine.paused = False
+        self._update_dev_summary()
 
     def _apply_exclusions(self, ex):
         self.settings["excluded"] = sorted(ex)
         self.engine.set_excluded(ex)
         self._update_dev_summary()
+
+    def set_device_controller(self, key, other_app, name="", vendor=""):
+        """Who controls a device: Central RGB, or another app (its vendor app, e.g. G HUB for a Logitech keyboard).
+        Handing it over stops Central RGB writing to it, puts it back in its own mode, and keeps that app running
+        (no warnings about it, Close them leaves it alone)."""
+        ex = set(self.settings["excluded"])
+        (ex.add if other_app else ex.discard)(key)
+        self._apply_exclusions(ex)
+        apps = eng.apps_for_device(name, vendor)
+        allowed = set(self.settings.data.get("allowed_apps", []))
+        if other_app:
+            allowed |= set(apps)
+        else:                                       # still needed by another device handed to the same app?
+            still = set()
+            for k in ex:
+                still |= set(eng.apps_for_device(k.split("|", 1)[0]))
+            allowed -= set(apps) - still
+        self.settings["allowed_apps"] = sorted(allowed)
+        eng.ALLOWED_APPS = set(allowed)
+        card = next((c for c in self.device_cards if c.key == key), None)
+        if card is not None:
+            card.set_state(key not in set(self.settings.data.get("off_devices", [])), other_app)
+        who = " / ".join(apps) or "its own app"
+        if other_app:
+            self.log(f"{name or 'Device'}: Central RGB no longer touches it; {who} can control its lighting. "
+                     f"If {who} doesn't take over right away, restart {who} or unplug and replug the device.", "ok")
+        else:
+            self.log(f"{name or 'Device'}: Central RGB controls its lighting again.", "ok")
+        self._bg(lambda: self.q.put(("conflicts", eng.find_conflicts())))
 
     def _ask_for_openrgb(self):
         ans = messagebox.askyesnocancel(
