@@ -180,18 +180,52 @@ HW_EFFECT_MODES = {"Breathing": ("breathing",),
                    "Color Cycle": ("spectrum cycle", "color cycle", "colour cycle", "rainbow")}
 
 
-def find_conflicts() -> dict[str, list[int]]:
-    """Running vendor RGB apps: friendly name -> process ids."""
+def find_conflicts(allowed=None) -> dict[str, list[int]]:
+    """Running vendor RGB apps: friendly name -> process ids (apps the user chose to keep are left out)."""
+    allowed = ALLOWED_APPS if allowed is None else set(allowed)
     out: dict[str, list[int]] = {}
     try:
         import psutil
         for p in psutil.process_iter(["name", "exe"]):
             app = _conflict_name(p.info["name"], p.info.get("exe") or "")
-            if app:
+            if app and app not in allowed:
                 out.setdefault(app, []).append(p.pid)
     except Exception:
         pass
     return out
+
+
+# Vendor apps the user has chosen to keep (Devices > a device > Who controls it > Another app): Central RGB
+# doesn't warn about them and Close them leaves them running. Set by the app from settings["allowed_apps"].
+ALLOWED_APPS: set[str] = set()
+
+# Which vendor app drives a brand's gear, for handing a device over to it
+BRAND_APPS = {
+    "logitech": ["Logitech G HUB"],
+    "razer": ["Razer Synapse"],
+    "steelseries": ["SteelSeries GG", "SteelSeries Engine"],
+    "corsair": ["Corsair iCUE"],
+    "asus": ["ASUS Armoury Crate", "ASUS Aura / Armoury Crate lighting service"],
+    "msi": ["MSI Center / Mystic Light", "MSI Mystic Light"],
+    "gigabyte": ["Gigabyte RGB Fusion", "Gigabyte Control Center"],
+    "aorus": ["Gigabyte RGB Fusion", "Gigabyte Control Center"],
+    "nzxt": ["NZXT CAM"],
+    "lian li": ["Lian Li L-Connect"],
+    "thermaltake": ["Thermaltake RGB Plus"],
+    "hyperx": ["HyperX NGENUITY"],
+    "asrock": ["ASRock Polychrome"],
+}
+
+
+def apps_for_device(name: str, vendor: str = "") -> list[str]:
+    """The vendor apps that drive this device (from its vendor, else its name), e.g. G915 X -> Logitech G HUB."""
+    text = f"{vendor} {name}".lower()
+    for brand, apps in BRAND_APPS.items():
+        if brand in text:
+            return list(apps)
+    if re.search(r"\bg(915|815|715|713|613|513|512|502|305|pro)\b", text):
+        return list(BRAND_APPS["logitech"])
+    return []
 
 
 # Install folders of vendor apps that run several helpers and services (MSI Center starts Mystic Light's
@@ -214,7 +248,7 @@ def _conflict_name(name: str, path: str = "") -> str | None:
     return None
 
 
-def close_conflicts(log=print) -> list[str]:
+def close_conflicts(log=print, allowed=None) -> list[str]:
     """Close the vendor RGB apps that hold the hardware, including their background services
     (e.g. MSI's Mystic Light service keeps running after MSI Center is closed). Services are set to
     start manually so they don't grab the hardware again at the next sign-in; the vendor app still
@@ -227,13 +261,16 @@ def close_conflicts(log=print) -> list[str]:
         import psutil
     except Exception:
         return done
-    exes = set(CONFLICTING_APPS)
+    allowed = ALLOWED_APPS if allowed is None else set(allowed)
+    exes = {e for e, app in CONFLICTING_APPS.items() if app not in allowed}
     try:                                         # services first, so they can't restart the processes
         for svc in psutil.win_service_iter():
             try:
                 info = svc.as_dict()
                 binpath = (info.get("binpath") or "").lower()
                 if not any(e in binpath for e in exes) and not _conflict_name("", binpath):
+                    continue
+                if _conflict_name("", binpath) in allowed:
                     continue
                 name = info["name"]
                 label = info.get("display_name") or name
@@ -257,7 +294,7 @@ def close_conflicts(log=print) -> list[str]:
     for p in psutil.process_iter(["name", "exe"]):
         try:
             app = _conflict_name(p.info["name"], p.info.get("exe") or "")
-            if not app:
+            if not app or app in allowed:            # the user keeps this one for a device it controls
                 continue
             p.terminate()
             try:
@@ -401,7 +438,9 @@ class Settings:
     DEFAULTS = {
         "openrgb_path": "",
         "state": {"color": [0, 120, 255], "effect": "Static", "brightness": 100, "speed": 50},
-        "excluded": [],
+        "excluded": [],            # devices another app controls (Central RGB leaves them alone)
+        "off_devices": [],         # devices switched off on the Devices page
+        "allowed_apps": [],        # vendor apps kept running for the devices they control
         "device_overrides": {},
         "profiles": {
             "Ocean": {"color": [0, 120, 255], "effect": "Static", "brightness": 100, "speed": 50},
@@ -1794,7 +1833,10 @@ class LightingEngine(threading.Thread):
         self.lock = threading.RLock()  # guards the SDK socket + state
         self.client: OpenRGBClient | None = None
         self.state = {"color": [0, 120, 255], "effect": "Static", "brightness": 100, "speed": 50}
-        self.excluded: set[str] = set()
+        self.excluded: set[str] = set()        # devices another app controls: never written to
+        self.off: set[str] = set()             # devices switched off: kept dark
+        self.first_modes: dict[str, int] = {}  # the mode each device was in when first seen (handed back on release)
+        self._handed_back: set[str] = set()
         self.overrides: dict[str, dict] = {}   # device key -> its own lighting state
         self.broken: set[str] = set()      # devices that errored; skipped until next rescan
         self.dirty = True
@@ -1954,9 +1996,40 @@ class LightingEngine(threading.Thread):
         return done
 
     def set_excluded(self, keys):
+        """Devices another app controls. Central RGB stops writing to them and, once, puts each back in the mode
+        it found it in (when that wasn't OpenRGB's own Direct mode), so the device's own app can take over."""
         with self.lock:
-            self.excluded = set(keys)
+            keys = set(keys)
+            for k in keys - self.excluded:
+                self._handed_back.discard(k)
+                for pk in [pk for pk in self.prepared if pk[0] == k]:
+                    self.prepared.pop(pk, None)
+                self.last_sent.pop(k, None)
+            self.excluded = keys
             self.dirty = True
+
+    def set_off(self, keys):
+        """Devices whose lights are switched off."""
+        with self.lock:
+            self.off = set(keys)
+            self.dirty = True
+
+    def _hand_back(self):
+        for dev in self.devices():
+            key = device_key(dev)
+            if key in self.excluded and key not in self._handed_back:
+                self._handed_back.add(key)
+                idx = self.first_modes.get(key)
+                try:
+                    mode = dev.modes[idx] if idx is not None else None
+                except Exception:
+                    mode = None
+                if mode is not None and mode.name.lower() not in ("direct", "custom"):
+                    try:
+                        dev.set_mode(mode)
+                        self.log(f"{dev.name}: handed back in its own '{mode.name}' mode for its app to take over.")
+                    except Exception:
+                        pass
 
     def force_reapply(self):
         with self.lock:
@@ -2115,9 +2188,15 @@ class LightingEngine(threading.Thread):
                 n_ram = sum(1 for d in self.targets() if getattr(d, "type", None) == DeviceType.DRAM)
                 ram_cycle = max(ram_every, n_ram)
                 ram_idx = 0
+                for d in self.devices():               # remember each device's own mode before we touch it
+                    self.first_modes.setdefault(device_key(d), getattr(d, "active_mode", None))
+                if self.excluded - self._handed_back:
+                    self._hand_back()
                 for idx, dev in enumerate(self.targets()):
                     key = device_key(dev)
                     st = ov.get(key) or base            # a device can have its own lighting
+                    if key in self.off:                 # switched off: dark, whatever the effect
+                        st = dict(st, effect="Static", color=(0, 0, 0), brightness=0)
                     animated = is_animated(st["effect"])
                     is_ram = getattr(dev, "type", None) == DeviceType.DRAM
                     dev_dirty = dirty or key in self.ram_pending

@@ -244,7 +244,7 @@ EMERGENCY_TEMP = 90   # CPU or GPU at 90 °C or more -> every fan to 100 %
 |---|---|
 | Home | See your devices, current lighting, fan profile and CPU/GPU temperatures. Quick actions: Rainbow, all lights off, fan profile, game overlay on/off |
 | Lighting | Color wheel, hex code, 18 color swatches, 16 preset effects, 5 basic effects, brightness, speed, apply to all devices, save to hardware |
-| Devices | See every device and its LED count, switch devices on or off, rescan |
+| Devices | See every device and its LED count, switch a device's lights off or on, hand a device to its own app (e.g. a Logitech keyboard to G HUB) under **Customize > Who controls it**, rescan |
 | Fans | Profiles, custom curve, live CPU and GPU temperatures, a manual slider per fan (tap **MANUAL ↺** to go back to the curve) |
 | Monitor → Overview | CPU / GPU / RAM gauges and graphs, network up/down, drive usage, uptime, power draw |
 | Monitor → Advanced | Search and filter every sensor, copy full system details to the clipboard |

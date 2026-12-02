@@ -1,0 +1,249 @@
+# Central RGB - control all your PC's RGB lighting, fans and system monitoring from one app.
+# Copyright (C) 2026 steven-t0764
+#
+# This program is free software: you can redistribute it and/or modify it under the terms of the
+# GNU General Public License as published by the Free Software Foundation, either version 3 of the
+# License, or (at your option) any later version. It is distributed WITHOUT ANY WARRANTY; see the
+# GNU General Public License for more details: <https://www.gnu.org/licenses/>.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""
+Turning one device's lights off, and handing a device to another app (the owner's G915 X to Logitech G HUB):
+  - the switch on a device card really turns that device dark while the others keep their lighting, and on
+    again brings its lighting back
+  - "Another app" stops Central RGB writing to the device, puts it back in its own mode once (unless that was
+    OpenRGB's Direct mode), and keeps the device's app: no warning about it and Close them leaves it running
+  - switching back to Central RGB lets it control the device again and drops the app from the kept list,
+    unless another device handed to the same app still needs it
+  - devices switched off before this version count as handed to their app (that's what the owner wanted)
+
+Run from the repo root:  python -m unittest discover tests
+"""
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+os.environ.setdefault("APPDATA", tempfile.mkdtemp())
+
+from openrgb.utils import DeviceType  # noqa: E402
+
+import fake_openrgb  # noqa: E402
+import rgb_engine as eng  # noqa: E402
+
+G915X = ("G915 X LS", DeviceType.KEYBOARD, "Logitech", [("Keyboard", 109)], ("Direct", "Static", "Breathing", "Off"))
+PC = fake_openrgb.B550_PC[:2] + [G915X]
+
+
+def engine():
+    fake_openrgb.install(eng, devices=PC)
+    e = eng.LightingEngine(lambda *a, **k: None)
+    assert e.connect()
+    e.set_state(effect="Static", color=(150, 0, 255), brightness=100, speed=50)
+    return e
+
+
+def step(e, n=1):
+    with mock.patch.object(eng, "find_conflicts", lambda *a, **k: {}):
+        for _ in range(n):
+            e.step()
+
+
+def lit(dev):
+    return any((c.red, c.green, c.blue) != (0, 0, 0) for c in dev.colors) or dev.modes[dev.active_mode].name != "Static" \
+        or any((c.red, c.green, c.blue) != (0, 0, 0) for c in (dev.modes[dev.active_mode].colors or []))
+
+
+def kb_of(e):
+    return next(d for d in e.client.devices if d.name == "G915 X LS")
+
+
+class LightsOff(unittest.TestCase):
+    def tearDown(self):
+        fake_openrgb.install(eng)
+
+    def test_switch_turns_only_that_device_dark(self):
+        e = engine()
+        step(e)
+        kb = kb_of(e)
+        others = [d for d in e.client.devices if d is not kb]
+        e.set_off({eng.device_key(kb)})
+        step(e)
+        self.assertFalse(lit(kb))
+        self.assertTrue(all(lit(d) for d in others))
+        e.set_off(set())                                           # on again
+        step(e)
+        self.assertTrue(lit(kb))
+
+    def test_off_wins_over_a_device_s_own_lighting(self):
+        e = engine()
+        kb = kb_of(e)
+        e.set_overrides({eng.device_key(kb): {"effect": "Static", "color": (255, 0, 0), "brightness": 100, "speed": 50}})
+        e.set_off({eng.device_key(kb)})
+        step(e)
+        self.assertFalse(lit(kb))
+
+
+class HandOver(unittest.TestCase):
+    def tearDown(self):
+        fake_openrgb.install(eng)
+        eng.ALLOWED_APPS = set()
+
+    def test_not_written_after_handing_over(self):
+        e = engine()
+        step(e)
+        kb = kb_of(e)
+        e.set_excluded({eng.device_key(kb)})
+        kb.colors = [fake_openrgb.RGBColor(1, 2, 3)] * len(kb.leds)   # what G HUB shows
+        kb.active_mode = kb.modes.index(next(m for m in kb.modes if m.name == "Breathing"))
+        e.set_state(effect="Static", color=(0, 255, 0))
+        step(e, 3)
+        self.assertEqual((kb.colors[0].red, kb.colors[0].green, kb.colors[0].blue), (1, 2, 3))
+        self.assertEqual(kb.modes[kb.active_mode].name, "Breathing")
+
+    def test_put_back_in_the_mode_it_was_found_in(self):
+        fake_openrgb.install(eng, devices=PC)
+        e = eng.LightingEngine(lambda *a, **k: None)
+        e.connect()
+        kb = kb_of(e)
+        kb.active_mode = 2                                          # the keyboard was on its own Breathing
+        step(e)                                                     # Central RGB takes it over
+        self.assertNotEqual(kb.active_mode, 2)
+        e.set_excluded({eng.device_key(kb)})
+        step(e)
+        self.assertEqual(kb.modes[kb.active_mode].name, "Breathing")
+        kb.active_mode = 1
+        step(e, 2)                                                  # handed back once, not every frame
+        self.assertEqual(kb.active_mode, 1)
+
+    def test_direct_mode_is_not_handed_back(self):
+        e = engine()                                                # found in Direct (OpenRGB's own)
+        step(e)
+        kb = kb_of(e)
+        before = kb.active_mode
+        with mock.patch.object(kb, "set_mode", side_effect=AssertionError("should not set a mode")):
+            e.set_excluded({eng.device_key(kb)})
+            step(e)
+        self.assertEqual(kb.active_mode, before)
+
+    def test_apps_for_brands(self):
+        self.assertEqual(eng.apps_for_device("G915 X LS", "Logitech"), ["Logitech G HUB"])
+        self.assertEqual(eng.apps_for_device("G915 X LS"), ["Logitech G HUB"])          # name alone
+        self.assertEqual(eng.apps_for_device("Razer Huntsman V2", ""), ["Razer Synapse"])
+        self.assertIn("SteelSeries GG", eng.apps_for_device("SteelSeries Aerox 3 Wireless"))
+        self.assertEqual(eng.apps_for_device("Generic ARGB strip"), [])
+
+    def test_kept_apps_are_not_reported_or_closed(self):
+        procs = [SimpleNamespace(pid=11, info={"name": "lghub.exe", "exe": r"C:\Program Files\LGHUB\lghub.exe"}),
+                 SimpleNamespace(pid=12, info={"name": "iCUE.exe", "exe": r"C:\Program Files\Corsair\iCUE.exe"})]
+        fake_psutil = SimpleNamespace(process_iter=lambda attrs: iter(procs))
+        with mock.patch.dict(sys.modules, {"psutil": fake_psutil}):
+            eng.ALLOWED_APPS = {"Logitech G HUB"}
+            self.assertEqual(sorted(eng.find_conflicts()), ["Corsair iCUE"])
+            self.assertEqual(sorted(eng.find_conflicts(allowed=())), ["Corsair iCUE", "Logitech G HUB"])
+
+    def test_close_them_leaves_kept_apps_running(self):
+        closed = []
+
+        class Proc:
+            def __init__(self, pid, name):
+                self.pid, self.info = pid, {"name": name, "exe": ""}
+
+            def terminate(self):
+                closed.append(self.info["name"])
+
+            def wait(self, timeout=None):
+                return 0
+        procs = [Proc(1, "lghub.exe"), Proc(2, "lghub_agent.exe"), Proc(3, "iCUE.exe")]
+        fake_psutil = SimpleNamespace(process_iter=lambda attrs: iter(procs), win_service_iter=lambda: iter([]),
+                                      NoSuchProcess=ProcessLookupError, TimeoutExpired=TimeoutError)
+        with mock.patch.dict(sys.modules, {"psutil": fake_psutil}), mock.patch.object(eng, "IS_WIN", True), \
+                mock.patch.object(eng.time, "sleep", lambda s: None):
+            eng.close_conflicts(log=lambda *a: None, allowed={"Logitech G HUB"})
+        self.assertEqual(closed, ["iCUE.exe"])
+
+
+class InTheApp(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import central_rgb as cr
+        cls.cr = cr
+
+    def tearDown(self):
+        eng.ALLOWED_APPS = set()
+
+    def stand_in(self, excluded=(), off=(), allowed=()):
+        cr = self.cr
+        saved = {"excluded": list(excluded), "off_devices": list(off), "allowed_apps": list(allowed)}
+
+        class S(dict):
+            data = saved
+
+            def __getitem__(s, k):
+                return saved[k]
+
+            def __setitem__(s, k, v):
+                saved[k] = v
+        logs = []
+        app = SimpleNamespace(settings=S(), engine=mock.Mock(), device_cards=[], device_rows=[], connected=True,
+                              log=lambda m, *a: logs.append(m), _bg=lambda f: None, q=mock.Mock(),
+                              dev_summary=mock.Mock())
+        app._apply_exclusions = lambda ex: cr.App._apply_exclusions(app, ex)
+        app._apply_off = lambda off: cr.App._apply_off(app, off)
+        app._update_dev_summary = lambda: None
+        return app, saved, logs
+
+    def test_handing_the_g915x_to_g_hub_and_back(self):
+        cr = self.cr
+        app, saved, logs = self.stand_in()
+        key = "G915 X LS|HID: x|2633"
+        cr.App.set_device_controller(app, key, True, "G915 X LS", "Logitech")
+        self.assertEqual(saved["excluded"], [key])
+        self.assertEqual(saved["allowed_apps"], ["Logitech G HUB"])
+        self.assertEqual(eng.ALLOWED_APPS, {"Logitech G HUB"})
+        app.engine.set_excluded.assert_called_with({key})
+        self.assertIn("G HUB", logs[-1])
+        cr.App.set_device_controller(app, key, False, "G915 X LS", "Logitech")
+        self.assertEqual(saved["excluded"], [])
+        self.assertEqual(saved["allowed_apps"], [])
+
+    def test_app_kept_while_another_device_still_needs_it(self):
+        cr = self.cr
+        mouse = "Logitech G502 X Plus|HID: m|"
+        app, saved, _ = self.stand_in(excluded=[mouse], allowed=["Logitech G HUB"])
+        kb = "G915 X LS|HID: x|"
+        cr.App.set_device_controller(app, kb, True, "G915 X LS", "Logitech")
+        cr.App.set_device_controller(app, kb, False, "G915 X LS", "Logitech")
+        self.assertEqual(saved["allowed_apps"], ["Logitech G HUB"])          # the mouse still uses it
+
+    def test_card_switch_turns_lights_off_not_control(self):
+        cr = self.cr
+        app, saved, _ = self.stand_in()
+        cr.App._toggle_device(app, "kb", False)
+        self.assertEqual(saved["off_devices"], ["kb"])
+        self.assertEqual(saved["excluded"], [])
+        app.engine.set_off.assert_called_with({"kb"})
+        cr.App._toggle_device(app, "kb", True)
+        self.assertEqual(saved["off_devices"], [])
+
+    def test_card_shows_who_controls_it(self):
+        cr = self.cr
+        root = cr.ctk.CTk()
+        try:
+            c = cr.DeviceCard(root, "kb", "Keyboard", "G915 X LS", 109, True, lambda *a: None, lambda *a: None,
+                              released=True)
+            self.assertEqual(c.sub.cget("text"), "Another app controls it")
+            self.assertEqual(c.switch.cget("state"), "disabled")
+            c.set_state(False, False)
+            self.assertIn("lights off", c.sub.cget("text"))
+            self.assertEqual(c.switch.get(), 0)
+        finally:
+            root.destroy()
+
+
+if __name__ == "__main__":
+    unittest.main()
