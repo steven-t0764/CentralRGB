@@ -2310,6 +2310,7 @@ class App(ctk.CTk):
         self.after(300, lambda: self._bg(self._startup))
         self.after(800, lambda: self._bg(self._load_sysinfo))
         self.after(20000, self._auto_check_updates)
+        self.after(4000, self._verify_last_update)
 
     # ---------------------------------------------------------------- self-test (used by the CI build)
     def report_callback_exception(self, exc, val, tb):
@@ -5619,7 +5620,7 @@ class App(ctk.CTk):
             try:
                 path = upd.download(res.latest, kind, upd.download_dir(kind), progress)
                 self.log(f"Downloaded and verified {path.name} ({res.latest.tag}).", "ok")
-                self.q.put(("call", lambda: self._apply_update(kind, path)))
+                self.q.put(("call", lambda: self._apply_update(kind, path, res.latest)))
             except upd.UpdateError as e:
                 msg = str(e)
                 self.log(msg, "bad")
@@ -5627,6 +5628,48 @@ class App(ctk.CTk):
             finally:
                 self._update_busy = False
         threading.Thread(target=work, daemon=True).start()
+
+    def _verify_last_update(self):
+        """After 'Update now' the app reopens on its own. If it's still the old version, the install didn't happen:
+        say so (with the installer's own reason when its log has one) and offer the installer to run by hand."""
+        att = self.settings.data.get("update_attempt")
+        if not att:
+            return
+        self.settings["update_attempt"] = None
+        to = str(att.get("to", ""))
+        if upd.parse_version(APP_VERSION) >= upd.parse_version(to):
+            self.log(f"Updated from {att.get('from')} to {APP_VERSION}.", "ok")
+            return
+        reason = ""
+        try:
+            reason = upd.install_log_problem(upd.install_log_path().read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            pass
+        self.log(f"The update to {to} didn't install (still on {APP_VERSION})"
+                 + (f": {reason}" if reason else ": the installer finished without replacing the files")
+                 + ". Download the installer from the release page and run it once.", "bad")
+        self._show_update_failed_notice(to, att.get("page") or upd.RELEASES_PAGE, reason)
+
+    def _show_update_failed_notice(self, to, page, reason=""):
+        self._hide_update_notice()
+        card = SmoothFrame(self, fg_color=P["CARD"], corner_radius=10, border_width=1, border_color=P["BTN_LINE"])
+        self.update_notice = card
+        self.label(card, f"The update to {to} didn't install", 13, "bold", anchor="w").pack(fill="x", padx=16,
+                                                                                            pady=(14, 2))
+        self.update_notice_text = self.label(
+            card, f"You're still on {APP_VERSION}. Download the installer and run it once; your settings are kept."
+            + (f"\n\nSetup said: {reason}" if reason else ""), 11, color=P["MUTED"], anchor="w", justify="left",
+            wraplength=300)
+        self.update_notice_text.pack(fill="x", padx=16)
+        btns = ctk.CTkFrame(card, fg_color="transparent")
+        btns.pack(fill="x", padx=16, pady=(10, 14))
+        self.update_now_btn = self.primary(btns, "Download installer",
+                                           lambda: (webbrowser.open(page), self._hide_update_notice()),
+                                           height=30, width=150)
+        self.update_now_btn.pack(side="right")
+        self.secondary(btns, "Later", self._hide_update_notice, height=30, width=80).pack(side="right", padx=(0, 8))
+        card.place(relx=1.0, rely=1.0, x=-24, y=-24, anchor="se")
+        card.lift()
 
     def _notice_text(self, txt):
         try:
@@ -5642,13 +5685,17 @@ class App(ctk.CTk):
         except Exception:
             pass
 
-    def _apply_update(self, kind, path):
+    def _apply_update(self, kind, path, release=None):
         try:
             upd.start_apply(kind, path)
         except upd.UpdateError as e:
             self.log(str(e), "bad")
             self._update_failed(str(e))
             return
+        if release is not None:                   # checked on the next start: did it really install?
+            self.settings["update_attempt"] = {"from": APP_VERSION, "to": release.tag.lstrip("vV"), "kind": kind,
+                                               "page": release.page, "at": time.time()}
+            self.settings.flush()
         self.log("Closing to install the update; Central RGB opens again on the new version.", "ok")
         self._quit()                  # the normal exit path: fans go back to the BIOS as on any close
 
