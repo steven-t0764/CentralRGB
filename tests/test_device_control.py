@@ -232,6 +232,7 @@ class InTheApp(unittest.TestCase):
 
     def test_card_shows_who_controls_it(self):
         cr = self.cr
+        cr.SmoothFrame._corner_cache.clear()          # corner pictures made for an earlier test's window
         root = cr.ctk.CTk()
         try:
             c = cr.DeviceCard(root, "kb", "Keyboard", "G915 X LS", 109, True, lambda *a: None, lambda *a: None,
