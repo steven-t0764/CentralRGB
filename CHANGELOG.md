@@ -3,6 +3,7 @@
 Changes that users will notice, newest first. Agents add a line under **Unreleased** with every change.
 
 ## Unreleased
+- **Update button fixed:** Update now could download the new version, close the app and open it again still on the old version, because setup quietly left the old files in place. It now makes sure the old copy has fully closed first, setup keeps a log, and if an update still doesn't install, the next start tells you why and offers the installer to run yourself.
 - **Turn a device's lights off, or hand it to its own app:** the switch on a device card now really turns that device's lights off (before, it only stopped Central RGB updating it, so nothing changed). To let another app light a device instead, like G HUB for a Logitech keyboard, open the device and set **Who controls it** to **Another app**: Central RGB stops touching it, gives it back in its own mode, and keeps that app running (no warning, and Close them leaves it alone). Devices you'd switched off before are handed to their app this way. <!-- big -->
 - Fixed a rare error where a scrolling page's resize handler could fail while the app was starting.
 - **FPS counter only in games:** the counter now shows up only for games, not over your browser, Discord, video players or other apps, even when they're full screen. Games are recognised from Windows' own list of games, where they're installed (Steam, Epic, GOG, Xbox, Riot, EA, Ubisoft, Battle.net...), or by filling the screen. If a game isn't picked up, turn off **Overlay > Only in games**.

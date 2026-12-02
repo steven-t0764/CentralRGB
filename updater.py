@@ -46,7 +46,22 @@ CHECKSUM_ASSETS = ("SHA256SUMS.txt", "SHA256SUMS")
 APP_ID = "{8C1F2E7A-5B3D-4C8E-9A61-2F7D3B9E4C10}_is1"   # Inno Setup uninstall key (AppId in central_rgb.iss)
 TIMEOUT = 15            # seconds, for every request
 CHECK_EVERY = 24 * 3600  # automatic checks: at most once a day
-INSTALLER_ARGS = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/RELAUNCH=1"]
+INSTALLER_ARGS = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/NORESTARTAPPLICATIONS",
+                  "/RELAUNCH=1"]
+
+
+def install_log_path() -> Path:
+    """Where the silent installer writes its log, so a failed update can say why."""
+    return Path(tempfile.gettempdir()) / "CentralRGB-update" / "install.log"
+
+
+def install_log_problem(text: str) -> str:
+    """The line in Inno Setup's log that explains a failed install ('' if none found)."""
+    keys = ("error", "failed", "access is denied", "being used by another process", "cannot", "aborted",
+            "restart", "fatal", "exception")
+    hits = [ln.strip() for ln in text.splitlines() if any(k in ln.lower() for k in keys)
+            and "succeeded" not in ln.lower() and not ln.lower().rstrip().endswith("? no")]
+    return hits[-1][:300] if hits else ""
 IS_WIN = os.name == "nt"
 
 # settings.json keys (absent in older settings files, which then use the defaults)
@@ -334,8 +349,16 @@ def helper_script(kind: str, pid: int, new_file: Path, exe: str | None = None) -
     exe = str(Path(exe or sys.executable).resolve())
     wait = f"Wait-Process -Id {int(pid)} -Timeout 120 -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 800"
     if kind == "installed":
-        args = ",".join(_ps_quote(a) for a in INSTALLER_ARGS)
-        return (f"{wait}; Start-Process -FilePath {_ps_quote(new_file)} -ArgumentList {args} -Wait; "
+        log = install_log_path()
+        args = ",".join(_ps_quote(a) for a in INSTALLER_ARGS + [f'/LOG="{log}"'])
+        # 1. make sure this copy really has closed (forced after the wait), 2. stop any other copy of Central RGB
+        #    still running from the same exe (a stray one keeps the files locked, and setup then silently leaves
+        #    the old version in place), 3. run setup with a log, 4. tidy up
+        return (f"{wait}; Stop-Process -Id {int(pid)} -Force -ErrorAction SilentlyContinue; "
+                f"Get-Process | Where-Object {{ $_.Path -and $_.Path -ieq {_ps_quote(exe)} }} "
+                f"| Stop-Process -Force -ErrorAction SilentlyContinue; "
+                f"Start-Sleep -Milliseconds 500; "
+                f"Start-Process -FilePath {_ps_quote(new_file)} -ArgumentList {args} -Wait; "
                 f"Remove-Item -LiteralPath {_ps_quote(new_file)} -Force -ErrorAction SilentlyContinue")
     if kind == "portable":
         old = exe + ".old"
