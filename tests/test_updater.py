@@ -14,8 +14,10 @@ import os
 import sys
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
@@ -235,6 +237,92 @@ class AutoCheckSetting(unittest.TestCase):
                     os.environ.pop("APPDATA", None)
                 else:
                     os.environ["APPDATA"] = old_env
+
+
+class InstallReallyHappens(unittest.TestCase):
+    """The owner's update to 2.8.1 downloaded, closed the app and reopened it, still on 2.8.0: setup had left
+    the old files in place without saying why. Now setup gets its way cleared and keeps a log, and the next
+    start checks the version and explains a failed install."""
+
+    def script(self):
+        return upd.helper_script("installed", 4321, Path("C:/Temp/CentralRGB-Setup-update.exe"),
+                                 "C:/Program Files/Central RGB/Central RGB.exe")
+
+    def test_setup_keeps_a_log_and_doesnt_restart_old_copies(self):
+        s = self.script()
+        self.assertIn("/LOG=", s)
+        self.assertIn(str(upd.install_log_path()), s)
+        self.assertIn("/NORESTARTAPPLICATIONS", s)
+
+    def test_the_old_copy_is_really_closed_first(self):
+        s = self.script()
+        wait, force = s.index("Wait-Process -Id 4321"), s.index("Stop-Process -Id 4321 -Force")
+        self.assertLess(wait, force)
+        self.assertLess(force, s.index("Start-Process -FilePath"))
+        self.assertIn("-ieq", s)                                     # other copies: matched on this exact exe only
+        self.assertNotIn("StartsWith", s)                            # never everything in the install folder
+
+    def test_reason_found_in_the_setup_log(self):
+        log = ("2026-11-29 23:11:40.123   Setup version: Inno Setup version 6.4.3\n"
+               "2026-11-29 23:11:41.000   -- File entry --\n"
+               "2026-11-29 23:11:41.500   DeleteFile failed; code 5.\n"
+               "2026-11-29 23:11:41.501   Access is denied.\n"
+               "2026-11-29 23:11:42.000   Need to restart Windows? No\n")
+        self.assertEqual(upd.install_log_problem(log).split("   ")[-1], "Access is denied.")
+        self.assertEqual(upd.install_log_problem("Installation process succeeded.\nNeed to restart Windows? No"), "")
+
+
+class VerifyAfterUpdate(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import central_rgb as cr
+        cls.cr = cr
+
+    def stand_in(self, attempt):
+        data = {"update_attempt": attempt}
+
+        class S(dict):
+            def __setitem__(s, k, v):
+                data[k] = v
+        st = S()
+        st.data = data
+        logs, shown = [], []
+        app = types.SimpleNamespace(settings=st, log=lambda m, *a: logs.append(m),
+                                    _show_update_failed_notice=lambda *a: shown.append(a))
+        return app, data, logs, shown
+
+    def test_still_old_version_says_so_and_offers_the_installer(self):
+        cr = self.cr
+        app, data, logs, shown = self.stand_in({"from": cr.APP_VERSION, "to": "99.0.0", "page": "https://x/r"})
+        with mock.patch.object(upd, "install_log_path", lambda: Path("/nonexistent/install.log")):
+            cr.App._verify_last_update(app)
+        self.assertIn("didn't install", logs[-1])
+        self.assertEqual(shown[0][0], "99.0.0")
+        self.assertEqual(shown[0][1], "https://x/r")
+        self.assertIsNone(data["update_attempt"])                     # only reported once
+
+    def test_reason_from_the_setup_log_is_passed_on(self):
+        cr = self.cr
+        log = Path(tempfile.mkdtemp()) / "install.log"
+        log.write_text("x   DeleteFile failed; code 5.\nx   Access is denied.\n", encoding="utf-8")
+        app, data, logs, shown = self.stand_in({"from": cr.APP_VERSION, "to": "99.0.0"})
+        with mock.patch.object(upd, "install_log_path", lambda: log):
+            cr.App._verify_last_update(app)
+        self.assertIn("Access is denied", logs[-1])
+        self.assertIn("Access is denied", shown[0][2])
+
+    def test_successful_update_is_just_logged(self):
+        cr = self.cr
+        app, data, logs, shown = self.stand_in({"from": "0.0.1", "to": cr.APP_VERSION})
+        cr.App._verify_last_update(app)
+        self.assertEqual(shown, [])
+        self.assertIn("Updated from 0.0.1", logs[-1])
+
+    def test_nothing_to_check(self):
+        cr = self.cr
+        app, data, logs, shown = self.stand_in(None)
+        cr.App._verify_last_update(app)
+        self.assertEqual((logs, shown), ([], []))
 
 
 if __name__ == "__main__":
