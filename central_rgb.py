@@ -3234,6 +3234,7 @@ class App(ctk.CTk):
                                        wraplength=780)
         self.missing_text.pack(fill="x", padx=16, pady=(2, 10))
         yield
+        self.released_box = ctk.CTkFrame(p, fg_color="transparent")
         _sc_dev_area = LightScroll(p, bg=P["BG"])
         self.dev_area = _sc_dev_area.inner
         yield
@@ -3245,6 +3246,7 @@ class App(ctk.CTk):
         yield
         self.dev_empty.grid(row=0, column=0, columnspan=2, pady=50)
         self._update_missing_bar(getattr(self, "_missing", None))
+        self._show_released()
 
     def _fill_devices(self, rows):
         self.device_rows = rows
@@ -3267,6 +3269,8 @@ class App(ctk.CTk):
             c.grid(row=i // 2, column=i % 2, sticky="ew", padx=(0 if i % 2 == 0 else 6, 6 if i % 2 == 0 else 0), pady=(0, 12))
             self.device_cards.append(c)
         self._update_dev_summary()
+        self._show_released()
+        self._let_go_of_earlier_handovers(rows)
         if hasattr(self, "chip_row"):
             self._build_chips()
 
@@ -3292,6 +3296,95 @@ class App(ctk.CTk):
         if self.editor is not None:
             self.editor.destroy()
             self.editor = None
+
+    def _openrgb_let_go(self, key, other_app, name, vendor, apps):
+        """Make OpenRGB itself leave a handed-over device alone (or pick it up again): its detector goes off in
+        OpenRGB's config and OpenRGB restarts. Without this the device stays in OpenRGB's software mode with its
+        last colours and its own app can't take it back."""
+        released = dict(self.settings.data.get("released_info") or {})
+        if other_app:
+            info = None
+            try:
+                info = self.engine.device_info(key)
+            except Exception:
+                pass
+            info = info or {"name": name, "vendor": vendor}
+            names = eng.detectors_for_device(info, eng.openrgb_detector_names())
+            released[key] = {"name": name or info.get("name", ""), "vendor": vendor or info.get("vendor", ""),
+                             "apps": apps, "detectors": names}
+            self.settings["released_info"] = released
+            if not names:
+                return
+            shared = [d.name for d in self.engine.devices() if eng.device_key(d) != key
+                      and eng.detectors_for_device(self.engine.device_info(eng.device_key(d)) or {}, names) == names]
+            self.log(f"OpenRGB will stop opening {name} (its '{', '.join(names)}' detector is switched off), so "
+                     f"{' / '.join(apps) or 'its own app'} has it to itself. Restarting OpenRGB…"
+                     + (f" OpenRGB also finds {', '.join(shared)} that way, so Central RGB won't light "
+                        f"{'it' if len(shared) == 1 else 'them'} either until you take {name} back." if shared else ""),
+                     "info")
+            self._bg(lambda: self._full_rescan("handover", wait=True,
+                                               before_launch=lambda: eng.set_openrgb_detectors(names, False)))
+        else:
+            entry = released.pop(key, None) or {}
+            self.settings["released_info"] = released
+            names = [n for n in entry.get("detectors", [])
+                     if not any(n in (e.get("detectors") or []) for e in released.values())]
+            if not names:
+                return
+            self.log(f"Letting OpenRGB find {entry.get('name') or name} again (switching '{', '.join(names)}' back "
+                     f"on). Restarting OpenRGB…", "info")
+            self._bg(lambda: self._full_rescan("handover", wait=True,
+                                               before_launch=lambda: eng.set_openrgb_detectors(names, True)))
+
+    def _let_go_of_earlier_handovers(self, rows):
+        """Devices handed to another app before OpenRGB could be told to leave them alone (2.9.1): do it once."""
+        if self.settings.data.get("handover_v2"):
+            return
+        released = self.settings.data.get("released_info") or {}
+        todo = [r for r in rows if r[0] in set(self.settings["excluded"]) and r[0] not in released]
+        self.settings["handover_v2"] = True
+        for key, _t, name, _leds in todo:
+            info = self.engine.device_info(key) or {}
+            vendor = info.get("vendor", "")
+            self._openrgb_let_go(key, True, name, vendor, eng.apps_for_device(name, vendor))
+
+    def _show_released(self):
+        """Devices handed to another app that OpenRGB no longer reports (it was told to leave them alone) get a
+        row on the Devices page, so they can be taken back."""
+        box = getattr(self, "released_box", None)
+        if box is None:
+            return
+        try:
+            if not box.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        for w in box.winfo_children():
+            w.destroy()
+        present = {r[0] for r in getattr(self, "device_rows", [])}
+        info = self.settings.data.get("released_info") or {}
+        gone = [(k, info.get(k) or {"name": k.split("|", 1)[0]}) for k in self.settings["excluded"] if k not in present]
+        if not gone:
+            if box.winfo_manager():
+                box.pack_forget()
+            return
+        self.caption(box, "Left to other apps").pack(fill="x", pady=(0, 6))
+        for k, e in gone:
+            row = SmoothFrame(box, fg_color=P["CARD"], corner_radius=8)
+            row.pack(fill="x", pady=(0, 8))
+            inner = ctk.CTkFrame(row, fg_color="transparent")
+            inner.pack(fill="x", padx=14, pady=10)
+            apps = " / ".join(e.get("apps") or []) or "its own app"
+            self.label(inner, e.get("name") or "Device", 13, "bold", anchor="w").pack(side="left")
+            self.label(inner, f"  ·  {apps} controls it; OpenRGB leaves it alone", 11, color=P["FAINT"],
+                       anchor="w").pack(side="left")
+            self.secondary(inner, "Use Central RGB", lambda k=k, e=e: self.set_device_controller(
+                k, False, e.get("name", ""), e.get("vendor", "")), height=28, width=130).pack(side="right")
+        if not box.winfo_manager():
+            try:
+                box.pack(fill="x", before=self.dev_area.master.master)
+            except tk.TclError:
+                box.pack(fill="x")
 
     def _open_device(self, key):
         """Pop up one device: a drawing of it with live LEDs, its exact model details, and its own lighting."""
@@ -5110,7 +5203,7 @@ class App(ctk.CTk):
             "after the PC starts.\n\nRe-detecting now restarts OpenRGB, and your RAM lighting will probably "
             "disappear until you shut the PC down fully.\n\nRe-detect anyway?")
 
-    def _full_rescan(self, why: str = "button", wait=False):
+    def _full_rescan(self, why: str = "button", wait=False, before_launch=None):
         """Rescan button: make OpenRGB look for hardware again. The hidden OpenRGB this app runs is
         restarted (it only detects devices when it starts); an OpenRGB you run yourself is just refreshed.
         wait=True (after Close them) waits for a rescan already running instead of skipping this one."""
@@ -5119,15 +5212,19 @@ class App(ctk.CTk):
         if not self._rescan_lock.acquire(blocking=wait, timeout=120 if wait else -1):
             return                           # a rescan is already running
         try:
-            self._full_rescan_locked(why)
+            self._full_rescan_locked(why, before_launch)
         finally:
             self._rescan_lock.release()
 
-    def _full_rescan_locked(self, why: str = "button"):
+    def _full_rescan_locked(self, why: str = "button", before_launch=None):
         if not self.manager.started_by_us() and not self.manager.own_copies():
+            if before_launch:
+                before_launch()
             self._rescan()                   # an OpenRGB you run yourself: just refresh its list
             return
         if not self._ram_guard_allows_restart(why):
+            if before_launch:
+                before_launch()              # used the next time OpenRGB starts
             self._rescan()                   # refresh the list without restarting OpenRGB
             return
         self.status("Re-detecting hardware…")
@@ -5141,6 +5238,8 @@ class App(ctk.CTk):
             time.sleep(0.2)
         self._wait_for_sensors()
         self._note_hardware_search()
+        if before_launch:
+            before_launch()                  # e.g. OpenRGB config changes, made while it isn't running
         if not self.manager.launch(exe):
             self.status("OpenRGB problem - see Settings", "bad")
             return
@@ -5279,6 +5378,8 @@ class App(ctk.CTk):
             allowed -= set(apps) - still
         self.settings["allowed_apps"] = sorted(allowed)
         eng.ALLOWED_APPS = set(allowed)
+        self._openrgb_let_go(key, other_app, name, vendor, apps)
+        self._show_released()
         card = next((c for c in self.device_cards if c.key == key), None)
         if card is not None:
             card.set_state(key not in set(self.settings.data.get("off_devices", [])), other_app)

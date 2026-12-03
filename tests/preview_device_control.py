@@ -11,8 +11,9 @@ Preview turning a device off and handing one to another app, on the simulated de
 
     xvfb-run -a -s "-screen 0 1300x840x24" python3 tests/preview_device_control.py [out]
 
-Saves devices.png (one device's lights off, the keyboard handed to its app) and device-who.png (the keyboard's
-page with "Who controls it" set to Another app).
+Saves devices.png (one device's lights off, the keyboard handed to its app), device-who.png (the keyboard's
+page with "Who controls it" set to Another app) and devices-left.png (a G915 X that OpenRGB was told to leave
+alone, listed under "Left to other apps" so it can be taken back).
 """
 import shutil
 import sys
@@ -48,6 +49,17 @@ def main():
         kb = key_of("Keyboard")
         app.set_device_controller(kb[0], True, kb[2], "Razer")   # keyboard handed to its app
 
+    def left():
+        app._close_device()
+        app.show_page("Devices")
+        key = "G915 X LS|HID: receiver|2633"
+        app.settings["excluded"] = sorted(set(app.settings["excluded"]) | {key})
+        info = dict(app.settings.data.get("released_info") or {})
+        info[key] = {"name": "G915 X LS", "vendor": "Logitech", "apps": ["Logitech G HUB"],
+                     "detectors": ["Logitech HID++ 2.0"]}
+        app.settings["released_info"] = info
+        app._show_released()
+
     def finish():
         try:
             app.engine.stop()
@@ -57,7 +69,7 @@ def main():
 
     steps = [(9000, setup), (2000, lambda: grab("devices")),
              (300, lambda: app._open_device(key_of("Keyboard")[0])), (1500, lambda: grab("device-who")),
-             (300, finish)]
+             (300, left), (1500, lambda: grab("devices-left")), (300, finish)]
     t = 0
     for delay, fn in steps:
         t += delay

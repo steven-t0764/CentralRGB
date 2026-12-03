@@ -289,7 +289,7 @@ class AppDetectionTests(_Inventory):
 
     def test_rescan_after_close_them_waits_for_a_running_scan(self):
         app = SimpleNamespace(_rescan_lock=threading.Lock(), ran=[])
-        app._full_rescan_locked = lambda why="button": app.ran.append(time.time())
+        app._full_rescan_locked = lambda why="button", before_launch=None: app.ran.append(time.time())
         app._rescan_lock.acquire()
         threading.Timer(0.2, app._rescan_lock.release).start()
         cr.App._full_rescan(app)                                 # the Rescan button skips while one runs
