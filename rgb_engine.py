@@ -228,6 +228,65 @@ def apps_for_device(name: str, vendor: str = "") -> list[str]:
     return []
 
 
+# --------------------------------------------------------------------------- letting OpenRGB go of a device
+# Handing a device to its own app only works if OpenRGB stops opening it: a keyboard OpenRGB holds in its
+# software (Direct) mode keeps its last colours, and G HUB / Synapse can't take it back. OpenRGB lets each
+# detector be switched off in its config (OpenRGB.json > Detectors > detectors > "<name>": false).
+# Most detectors are named after the device; generic ones are told apart by the description they give it.
+OPENRGB_GENERIC_DETECTORS = {"logitech hid++ 2.0 device": "Logitech HID++ 2.0"}
+
+
+def openrgb_config_path() -> Path:
+    """OpenRGB's own settings file (Central RGB starts OpenRGB without --config, so it uses this one)."""
+    base = os.environ.get("APPDATA") or str(Path.home() / ".config")
+    return Path(base) / "OpenRGB" / "OpenRGB.json"
+
+
+def openrgb_detector_names(path: Path | None = None) -> list[str]:
+    try:
+        data = json.loads((path or openrgb_config_path()).read_text(encoding="utf-8"))
+        return list((data.get("Detectors") or {}).get("detectors") or {})
+    except Exception:
+        return []
+
+
+def detectors_for_device(info: dict, known: list[str]) -> list[str]:
+    """The OpenRGB detector(s) that find this device, so switching them off makes OpenRGB leave it alone.
+    [] when it can't be told (then Central RGB just stops writing to it)."""
+    desc = str(info.get("description") or "").strip().lower()
+    if desc in OPENRGB_GENERIC_DETECTORS:
+        return [OPENRGB_GENERIC_DETECTORS[desc]]
+    name = str(info.get("name") or "").strip().lower()
+    if not name:
+        return []
+    exact = [k for k in known if k.lower() == name]
+    if exact:
+        return exact
+    starts = [k for k in known if k.lower().startswith(name)]
+    return starts if 1 <= len(starts) <= 4 else []
+
+
+def set_openrgb_detectors(names, enabled: bool, path: Path | None = None) -> bool:
+    """Switch OpenRGB detectors on or off in its config, keeping everything else in the file. Takes effect the
+    next time OpenRGB starts. Returns False if the file couldn't be written."""
+    path = path or openrgb_config_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except Exception:
+        return False                                  # a broken file: leave it to OpenRGB
+    det = data.setdefault("Detectors", {}).setdefault("detectors", {})
+    for n in names:
+        det[n] = bool(enabled)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, indent=4), encoding="utf-8")
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        return False
+
+
 # Install folders of vendor apps that run several helpers and services (MSI Center starts Mystic Light's
 # LEDKeeper2 and its own services from these). Anything running from them is closed with the app.
 CONFLICT_FOLDERS = {
@@ -528,6 +587,7 @@ class Settings:
         "excluded": [],            # devices another app controls (Central RGB leaves them alone)
         "off_devices": [],         # devices switched off on the Devices page
         "allowed_apps": [],        # vendor apps kept running for the devices they control
+        "released_info": {},       # handed-over devices: name, app and the OpenRGB detectors switched off for them
         "device_overrides": {},
         "key_colors": {},          # device key -> {LED name: [r, g, b]}: keys painted in the key editor
         "battery_alert": 15,       # warn when a wireless device drops to this % (0 = never)

@@ -15,9 +15,13 @@ Turning one device's lights off, and handing a device to another app (the owner'
   - switching back to Central RGB lets it control the device again and drops the app from the kept list,
     unless another device handed to the same app still needs it
   - devices switched off before this version count as handed to their app (that's what the owner wanted)
+  - handing over also makes OpenRGB itself leave the device alone: the detector that finds it is switched off in
+    OpenRGB's config and OpenRGB restarts (2.9.1 only stopped writing, so the G915 X kept its last colours,
+    dimmed, and G HUB couldn't take it back); taking it back switches the detector on again
 
 Run from the repo root:  python -m unittest discover tests
 """
+import json
 import os
 import sys
 import tempfile
@@ -195,6 +199,8 @@ class InTheApp(unittest.TestCase):
         app._apply_exclusions = lambda ex: cr.App._apply_exclusions(app, ex)
         app._apply_off = lambda off: cr.App._apply_off(app, off)
         app._update_dev_summary = lambda: None
+        app._openrgb_let_go = lambda *a: None          # (OpenRGBLetsGo tests that part)
+        app._show_released = lambda: None
         return app, saved, logs
 
     def test_handing_the_g915x_to_g_hub_and_back(self):
@@ -244,6 +250,124 @@ class InTheApp(unittest.TestCase):
             self.assertEqual(c.switch.get(), 0)
         finally:
             root.destroy()
+
+
+class OpenRGBLetsGo(unittest.TestCase):
+    KNOWN = ["Logitech HID++ 2.0", "Logitech Lightspeed Receiver", "Razer Huntsman V2", "Razer Huntsman V2 Analog",
+             "Corsair Vengeance RGB Pro"]
+
+    def test_which_detector_finds_a_device(self):
+        g915x = {"name": "G915 X LS", "description": "Logitech HID++ 2.0 Device", "vendor": "Logitech"}
+        self.assertEqual(eng.detectors_for_device(g915x, self.KNOWN), ["Logitech HID++ 2.0"])
+        self.assertEqual(eng.detectors_for_device({"name": "Razer Huntsman V2"}, self.KNOWN), ["Razer Huntsman V2"])
+        self.assertEqual(eng.detectors_for_device({"name": "Corsair Vengeance"}, self.KNOWN),
+                         ["Corsair Vengeance RGB Pro"])
+        self.assertEqual(eng.detectors_for_device({"name": "Mystery strip"}, self.KNOWN), [])
+
+    def test_config_is_edited_not_replaced(self):
+        cfg = Path(tempfile.mkdtemp()) / "OpenRGB.json"
+        cfg.write_text(json.dumps({"Server": {"port": 6742}, "Detectors": {"detectors": {"Razer Huntsman V2": True}}}))
+        self.assertTrue(eng.set_openrgb_detectors(["Logitech HID++ 2.0"], False, cfg))
+        data = json.loads(cfg.read_text())
+        self.assertEqual(data["Server"], {"port": 6742})
+        self.assertEqual(data["Detectors"]["detectors"], {"Razer Huntsman V2": True, "Logitech HID++ 2.0": False})
+        self.assertEqual(eng.openrgb_detector_names(cfg), ["Razer Huntsman V2", "Logitech HID++ 2.0"])
+        eng.set_openrgb_detectors(["Logitech HID++ 2.0"], True, cfg)
+        self.assertTrue(json.loads(cfg.read_text())["Detectors"]["detectors"]["Logitech HID++ 2.0"])
+
+    def test_missing_config_is_created_broken_one_left_alone(self):
+        d = Path(tempfile.mkdtemp())
+        self.assertTrue(eng.set_openrgb_detectors(["X"], False, d / "new" / "OpenRGB.json"))
+        bad = d / "bad.json"
+        bad.write_text("{not json")
+        self.assertFalse(eng.set_openrgb_detectors(["X"], False, bad))
+        self.assertEqual(bad.read_text(), "{not json")
+
+    def app(self, cfg, released=None, excluded=()):
+        import central_rgb as cr
+        saved = {"excluded": list(excluded), "off_devices": [], "allowed_apps": [],
+                 "released_info": dict(released or {})}
+
+        class S(dict):
+            data = saved
+
+            def __getitem__(s, k):
+                return saved[k]
+
+            def __setitem__(s, k, v):
+                saved[k] = v
+        rescans, logs = [], []
+        kb = SimpleNamespace(name="G915 X LS")
+        engine = SimpleNamespace(
+            device_info=lambda key: {"name": "G915 X LS", "description": "Logitech HID++ 2.0 Device",
+                                     "vendor": "Logitech"} if key.startswith("G915") else None,
+            devices=lambda: [], set_excluded=lambda ex: None)
+        app = SimpleNamespace(settings=S(), engine=engine, log=lambda m, *a: logs.append(m),
+                              _bg=lambda f: f(),
+                              _full_rescan=lambda why, wait=False, before_launch=None: (rescans.append(why),
+                                                                                          before_launch()))
+        return cr, app, saved, rescans, logs
+
+    def test_handing_over_switches_the_detector_off_and_restarts_openrgb(self):
+        cfg = Path(tempfile.mkdtemp()) / "OpenRGB.json"
+        cfg.write_text("{}")
+        cr, app, saved, rescans, logs = self.app(cfg)
+        with mock.patch.object(eng, "openrgb_config_path", lambda: cfg):
+            cr.App._openrgb_let_go(app, "G915 X LS|x", True, "G915 X LS", "Logitech", ["Logitech G HUB"])
+        self.assertEqual(rescans, ["handover"])
+        self.assertFalse(json.loads(cfg.read_text())["Detectors"]["detectors"]["Logitech HID++ 2.0"])
+        self.assertEqual(saved["released_info"]["G915 X LS|x"]["detectors"], ["Logitech HID++ 2.0"])
+        self.assertIn("G HUB has it to itself", logs[-1])
+
+    def test_taking_it_back_switches_the_detector_on_again(self):
+        cfg = Path(tempfile.mkdtemp()) / "OpenRGB.json"
+        cfg.write_text(json.dumps({"Detectors": {"detectors": {"Logitech HID++ 2.0": False}}}))
+        info = {"G915 X LS|x": {"name": "G915 X LS", "apps": ["Logitech G HUB"], "detectors": ["Logitech HID++ 2.0"]}}
+        cr, app, saved, rescans, logs = self.app(cfg, released=info)
+        with mock.patch.object(eng, "openrgb_config_path", lambda: cfg):
+            cr.App._openrgb_let_go(app, "G915 X LS|x", False, "G915 X LS", "Logitech", ["Logitech G HUB"])
+        self.assertTrue(json.loads(cfg.read_text())["Detectors"]["detectors"]["Logitech HID++ 2.0"])
+        self.assertEqual(saved["released_info"], {})
+
+    def test_detector_stays_off_while_another_handed_device_needs_it(self):
+        cfg = Path(tempfile.mkdtemp()) / "OpenRGB.json"
+        cfg.write_text(json.dumps({"Detectors": {"detectors": {"Logitech HID++ 2.0": False}}}))
+        info = {"G915 X LS|x": {"name": "G915 X LS", "detectors": ["Logitech HID++ 2.0"]},
+                "G502 X|m": {"name": "G502 X", "detectors": ["Logitech HID++ 2.0"]}}
+        cr, app, saved, rescans, logs = self.app(cfg, released=info)
+        with mock.patch.object(eng, "openrgb_config_path", lambda: cfg):
+            cr.App._openrgb_let_go(app, "G915 X LS|x", False, "G915 X LS", "Logitech", [])
+        self.assertEqual(rescans, [])
+        self.assertFalse(json.loads(cfg.read_text())["Detectors"]["detectors"]["Logitech HID++ 2.0"])
+
+    def test_earlier_handover_is_applied_once(self):
+        cfg = Path(tempfile.mkdtemp()) / "OpenRGB.json"
+        cfg.write_text("{}")
+        cr, app, saved, rescans, logs = self.app(cfg, excluded=["G915 X LS|x"])
+        app._openrgb_let_go = lambda *a: cr.App._openrgb_let_go(app, *a)
+        rows = [("G915 X LS|x", "Keyboard", "G915 X LS", 109), ("ram|1", "RAM", "Vengeance", 10)]
+        with mock.patch.object(eng, "openrgb_config_path", lambda: cfg):
+            cr.App._let_go_of_earlier_handovers(app, rows)
+            cr.App._let_go_of_earlier_handovers(app, rows)
+        self.assertEqual(rescans, ["handover"])
+        self.assertTrue(saved["handover_v2"])
+
+    def test_restart_writes_the_config_while_openrgb_is_stopped(self):
+        import central_rgb as cr
+        order = []
+        mgr = SimpleNamespace(started_by_us=lambda: True, own_copies=lambda: [1], find_exe=lambda: "x",
+                              stop_own_copies=lambda: order.append("stop"), server_running=lambda: False,
+                              launch=lambda exe: order.append("launch") or True)
+        app = SimpleNamespace(manager=mgr, engine=SimpleNamespace(disconnect=lambda: None, connect=lambda: False),
+                              status=lambda *a, **k: None, log=lambda *a, **k: None,
+                              _ram_guard_allows_restart=lambda why: True, _wait_for_sensors=lambda: None,
+                              _note_hardware_search=lambda: None, _rescan=lambda **k: order.append("rescan"))
+        cr.App._full_rescan_locked(app, "handover", lambda: order.append("config"))
+        self.assertEqual(order, ["stop", "config", "launch"])
+        order.clear()
+        app._ram_guard_allows_restart = lambda why: False             # DDR5 and the user said no: next start
+        cr.App._full_rescan_locked(app, "handover", lambda: order.append("config"))
+        self.assertEqual(order, ["config", "rescan"])
 
 
 if __name__ == "__main__":
