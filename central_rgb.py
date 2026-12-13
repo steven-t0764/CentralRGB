@@ -3195,7 +3195,7 @@ class App(ctk.CTk):
 
     # ---------------------------------------------------------------- Devices
     def _page_devices(self, p):
-        h = self.header(p, "Devices", "Every RGB device OpenRGB found. Switch one off to turn its lights off.")
+        h = self.header(p, "Devices", "Every RGB device OpenRGB found. Switch one off to turn its lights off or hand it to its own app.")
         yield
         bar = ctk.CTkFrame(p, fg_color="transparent")
         yield
@@ -3314,6 +3314,11 @@ class App(ctk.CTk):
                              "apps": apps, "detectors": names}
             self.settings["released_info"] = released
             if not names:
+                self.log(f"Central RGB stopped lighting {name or 'the device'}, but couldn't tell which OpenRGB "
+                         f"detector finds it, so OpenRGB may still hold it and {' / '.join(apps) or 'its own app'} "
+                         f"may not get it back. To finish: close Central RGB, open OpenRGB, untick "
+                         f"{name or 'the device'} under Settings > Supported Devices, close OpenRGB and start "
+                         f"Central RGB again.", "warn")
                 return
             shared = [d.name for d in self.engine.devices() if eng.device_key(d) != key
                       and eng.detectors_for_device(self.engine.device_info(eng.device_key(d)) or {}, names) == names]
@@ -5220,6 +5225,9 @@ class App(ctk.CTk):
         if not self.manager.started_by_us() and not self.manager.own_copies():
             if before_launch:
                 before_launch()
+            if why == "handover":            # its config only counts when it starts, and Central RGB can't restart it
+                self.log("OpenRGB was started outside Central RGB, so it wasn't restarted: close OpenRGB fully "
+                         "(also from the tray) and open it again so it stops or starts opening that device.", "warn")
             self._rescan()                   # an OpenRGB you run yourself: just refresh its list
             return
         if not self._ram_guard_allows_restart(why):
@@ -5333,13 +5341,49 @@ class App(ctk.CTk):
                 self.log(f"  {t}: {name} ({leds} LEDs)", "info")
 
     def _toggle_device(self, key, on):
-        """The switch on a device card: its lights on or off."""
+        """The switch on a device card: its lights on or off. Switching off a device that has its own app (a
+        Logitech keyboard and G HUB, say) asks first whether that app should control it instead, because
+        "off" usually means "stop using Central RGB for this"; the answer can hand the device over."""
+        if not on and key not in set(self.settings["excluded"]):
+            choice, name, vendor, apps = self._ask_off_or_hand_over(key)
+            if choice is None:                      # cancelled: the switch goes back on, nothing changes
+                card = next((c for c in self.device_cards if c.key == key), None)
+                if card is not None:
+                    card.set_state(True, card.released)
+                return
+            if choice == "app":
+                self.set_device_controller(key, True, name, vendor)
+                return
         off = set(self.settings.data.get("off_devices", []))
         (off.discard if on else off.add)(key)
         self._apply_off(off)
         card = next((c for c in self.device_cards if c.key == key), None)
         if card is not None:
             card.set_state(on, card.released)
+
+    def _ask_off_or_hand_over(self, key):
+        """For the card switch: ('app' | 'off' | None for cancel, name, vendor, apps). Devices with no app of
+        their own just go dark without a question."""
+        name = next((r[2] for r in getattr(self, "device_rows", []) if r[0] == key), "") or key.split("|", 1)[0]
+        info = None
+        try:
+            info = self.engine.device_info(key)
+        except Exception:
+            pass
+        vendor = (info or {}).get("vendor", "") or ""
+        name = name or (info or {}).get("name", "")
+        apps = eng.apps_for_device(name, vendor)
+        if not apps:
+            return "off", name, vendor, apps
+        who = " / ".join(apps)
+        ans = messagebox.askyesnocancel(
+            f"Turn off {name}",
+            f"Should {who} control {name}'s lighting instead?\n\n"
+            f"Yes  = hand it to {who}: Central RGB and OpenRGB let go of it\n"
+            f"No   = keep it in Central RGB with its lights off\n"
+            f"Cancel = leave it as it is",
+            parent=self)
+        return {True: "app", False: "off"}.get(ans), name, vendor, apps
 
     def _set_all_devices(self, on):
         off = set(self.settings.data.get("off_devices", []))

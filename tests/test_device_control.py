@@ -201,7 +201,23 @@ class InTheApp(unittest.TestCase):
         app._update_dev_summary = lambda: None
         app._openrgb_let_go = lambda *a: None          # (OpenRGBLetsGo tests that part)
         app._show_released = lambda: None
+        app.engine.device_info.return_value = None
+        app._ask_off_or_hand_over = lambda key: cr.App._ask_off_or_hand_over(app, key)
+        app.set_device_controller = lambda *a: cr.App.set_device_controller(app, *a)
         return app, saved, logs
+
+    def g915x_app(self, answer):
+        """A stand-in with the G915 X LS listed, and the off question answered with answer (True/False/None)."""
+        app, saved, logs = self.stand_in()
+        key = "G915 X LS|HID: x|2633"
+        app.device_rows = [(key, "Keyboard", "G915 X LS", 109)]
+        app.engine.device_info.return_value = {"name": "G915 X LS", "vendor": "Logitech"}
+        card = mock.Mock(key=key, released=False)
+        app.device_cards = [card]
+        asked = []
+        ask = mock.patch.object(self.cr.messagebox, "askyesnocancel",
+                                lambda title, msg, **k: asked.append(msg) or answer)
+        return app, saved, logs, key, card, asked, ask
 
     def test_handing_the_g915x_to_g_hub_and_back(self):
         cr = self.cr
@@ -236,6 +252,41 @@ class InTheApp(unittest.TestCase):
         cr.App._toggle_device(app, "kb", True)
         self.assertEqual(saved["off_devices"], [])
 
+    def test_switching_the_keyboard_off_can_hand_it_to_g_hub(self):
+        # the owner pressed the switch to give his G915 X back to G HUB, but it only went dark in Central RGB
+        app, saved, logs, key, card, asked, ask = self.g915x_app(True)
+        with ask:
+            self.cr.App._toggle_device(app, key, False)
+        self.assertEqual(len(asked), 1)
+        self.assertIn("Logitech G HUB", asked[0])
+        self.assertEqual(saved["excluded"], [key])               # handed over: Central RGB lets go
+        self.assertEqual(saved["off_devices"], [])               # not just dark
+        self.assertEqual(saved["allowed_apps"], ["Logitech G HUB"])
+        card.set_state.assert_called_with(True, True)
+
+    def test_switching_the_keyboard_off_can_still_just_turn_it_dark(self):
+        app, saved, logs, key, card, asked, ask = self.g915x_app(False)
+        with ask:
+            self.cr.App._toggle_device(app, key, False)
+        self.assertEqual(saved["off_devices"], [key])
+        self.assertEqual(saved["excluded"], [])
+        self.assertEqual(saved["allowed_apps"], [])
+
+    def test_cancel_leaves_the_keyboard_as_it_was(self):
+        app, saved, logs, key, card, asked, ask = self.g915x_app(None)
+        with ask:
+            self.cr.App._toggle_device(app, key, False)
+        self.assertEqual((saved["off_devices"], saved["excluded"]), ([], []))
+        card.set_state.assert_called_with(True, False)           # the switch flips back on
+
+    def test_switching_on_never_asks(self):
+        app, saved, logs, key, card, asked, ask = self.g915x_app(True)
+        saved["off_devices"] = [key]
+        with ask:
+            self.cr.App._toggle_device(app, key, True)
+        self.assertEqual(asked, [])
+        self.assertEqual(saved["off_devices"], [])
+
     def test_card_shows_who_controls_it(self):
         cr = self.cr
         root = cr.ctk.CTk()
@@ -262,6 +313,12 @@ class OpenRGBLetsGo(unittest.TestCase):
         self.assertEqual(eng.detectors_for_device({"name": "Corsair Vengeance"}, self.KNOWN),
                          ["Corsair Vengeance RGB Pro"])
         self.assertEqual(eng.detectors_for_device({"name": "Mystery strip"}, self.KNOWN), [])
+
+    def test_detector_found_when_the_device_name_leaves_out_the_maker(self):
+        known = ["Logitech G915TKL Wireless RGB Mechanical Gaming Keyboard", "Razer Huntsman V2"]
+        tkl = {"name": "G915TKL Wireless RGB Mechanical Gaming Keyboard", "vendor": "Logitech"}
+        self.assertEqual(eng.detectors_for_device(tkl, known), [known[0]])
+        self.assertEqual(eng.detectors_for_device({"name": "Mystery", "vendor": "Logitech"}, known), [])
 
     def test_config_is_edited_not_replaced(self):
         cfg = Path(tempfile.mkdtemp()) / "OpenRGB.json"
@@ -338,6 +395,27 @@ class OpenRGBLetsGo(unittest.TestCase):
             cr.App._openrgb_let_go(app, "G915 X LS|x", False, "G915 X LS", "Logitech", [])
         self.assertEqual(rescans, [])
         self.assertFalse(json.loads(cfg.read_text())["Detectors"]["detectors"]["Logitech HID++ 2.0"])
+
+    def test_says_how_to_finish_when_no_detector_is_known(self):
+        cfg = Path(tempfile.mkdtemp()) / "OpenRGB.json"
+        cfg.write_text("{}")
+        cr, app, saved, rescans, logs = self.app(cfg)
+        app.engine.device_info = lambda key: {"name": "Mystery Board", "vendor": "MSI"}
+        with mock.patch.object(eng, "openrgb_config_path", lambda: cfg):
+            cr.App._openrgb_let_go(app, "Mystery Board|y", True, "Mystery Board", "MSI", ["MSI Center"])
+        self.assertEqual(rescans, [])
+        self.assertIn("Supported Devices", logs[-1])            # not silent any more
+
+    def test_openrgb_you_started_is_told_to_restart(self):
+        import central_rgb as cr
+        logs = []
+        mgr = SimpleNamespace(started_by_us=lambda: False, own_copies=lambda: [])
+        app = SimpleNamespace(manager=mgr, log=lambda m, *a: logs.append(m), _rescan=lambda **k: None)
+        cr.App._full_rescan_locked(app, "handover", lambda: None)
+        self.assertIn("open it again", logs[-1])
+        logs.clear()
+        cr.App._full_rescan_locked(app, "button", None)
+        self.assertEqual(logs, [])
 
     def test_earlier_handover_is_applied_once(self):
         cfg = Path(tempfile.mkdtemp()) / "OpenRGB.json"
