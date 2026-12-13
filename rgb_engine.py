@@ -178,6 +178,11 @@ DRAM_MIN_CHANGE = 4          # a RAM frame is only sent if some LED moved at lea
 # Built-in effects the RAM can run by itself (its own hardware mode), so nothing is streamed at all.
 HW_EFFECT_MODES = {"Breathing": ("breathing",),
                    "Color Cycle": ("spectrum cycle", "color cycle", "colour cycle", "rainbow")}
+# Extra hardware modes for RGB RAM that OpenRGB can't stream frames to (no Direct mode, e.g. Corsair
+# Vengeance RGB PRO with older firmware). Those sticks only take colours through "Custom", which rewrites
+# the stick's saved lighting and restarts it on every write, so streaming an animation there flickers.
+HW_FALLBACK_MODES = {"Breathing": ("color pulse",),
+                     "Rainbow Wave": ("rainbow wave",)}
 
 
 def find_conflicts(allowed=None) -> dict[str, list[int]]:
@@ -1906,6 +1911,8 @@ class LightingEngine(threading.Thread):
         self.frame = 0                         # main-loop tick counter (RAM runs on every Nth tick)
         self.ram_conflict_checked = False
         self.ram_pending: set[str] = set()     # RAM sticks with a change still waiting for their bus slot
+        self.hw_sent: dict[str, tuple] = {}    # RAM stick -> the hardware effect (and settings) last started on it
+        self._held_noted: set[str] = set()     # RAM sticks already logged as "can't stream, held still"
         self._stop_evt = threading.Event()
         self.paused = False
 
@@ -2108,20 +2115,29 @@ class LightingEngine(threading.Thread):
                      and m.color_mode in (ModeColors.MODE_SPECIFIC, ModeColors.PER_LED)), None)
 
     @staticmethod
+    def _can_stream(dev) -> bool:
+        """True if OpenRGB gives the device a Direct mode, where frames are plain colour writes. Without it
+        (Corsair RAM on older firmware only has "Custom"), every write reprograms the device's saved lighting."""
+        return any(m.name.lower() == "direct" for m in dev.modes)
+
+    @staticmethod
     def _hw_effect_mode(dev, st):
         """RGB RAM only: the stick's own hardware mode for this effect, if it can run it the way Central RGB
         would. The stick then animates by itself and nothing is streamed over the SMBus, so it can't flicker."""
         if getattr(dev, "type", None) != DeviceType.DRAM:
             return None
         effect = RENAMED.get(st.get("effect"), st.get("effect"))
-        for want in HW_EFFECT_MODES.get(effect, ()):
+        wants = HW_EFFECT_MODES.get(effect, ())
+        if not LightingEngine._can_stream(dev):
+            wants = wants + HW_FALLBACK_MODES.get(effect, ())
+        for want in wants:
             m = next((m for m in dev.modes if m.name.lower() == want), None)
             if m is None:
                 continue
             flags = getattr(m, "flags", 0) or 0
             if effect == "Breathing" and m.color_mode == ModeColors.MODE_SPECIFIC:
                 return m
-            if (effect == "Color Cycle" and m.color_mode in (ModeColors.NONE, ModeColors.RANDOM)
+            if (effect in ("Color Cycle", "Rainbow Wave") and m.color_mode in (ModeColors.NONE, ModeColors.RANDOM)
                     and (st.get("brightness", 100) >= 100 or flags & ModeFlags.HAS_BRIGHTNESS)):
                 return m
         return None
@@ -2259,6 +2275,19 @@ class LightingEngine(threading.Thread):
                         st = dict(st, effect="Static", color=(0, 0, 0), brightness=0)
                     animated = is_animated(st["effect"])
                     is_ram = getattr(dev, "type", None) == DeviceType.DRAM
+                    hw = self._hw_effect_mode(dev, st) if animated else None
+                    held = is_ram and animated and hw is None and not self._can_stream(dev)
+                    if held:
+                        # RAM without Direct: each write goes through "Custom", which rewrites the stick's saved
+                        # lighting and restarts it, so streaming frames makes it flicker. Hold one still frame
+                        # of the effect instead (written once per change), the way the stick shows it best.
+                        animated = False
+                        if key not in self._held_noted:
+                            self._held_noted.add(key)
+                            self.log(f"  {dev.name}: OpenRGB has no Direct mode for this stick (older firmware), "
+                                     f"so '{st['effect']}' is shown as a still colour pattern instead of animating "
+                                     "(animating it rewrites the stick's saved lighting every frame, which flickers). "
+                                     "Breathing, Color Cycle and Rainbow Wave run in the stick's own modes.")
                     dev_dirty = dirty or key in self.ram_pending
                     if not animated and not dev_dirty:
                         continue
@@ -2274,14 +2303,16 @@ class LightingEngine(threading.Thread):
                                 self.ram_pending.add(key)
                             continue
                         self.ram_pending.discard(key)
-                    hw = self._hw_effect_mode(dev, st) if animated else None
                     pkey = (key, animated, hw is not None)
                     if hw is not None:
-                        # the RAM runs this effect itself: one write when something changes, then nothing
-                        if not dev_dirty and pkey in self.prepared:
+                        # the RAM runs this effect itself: one write when its settings change, then nothing.
+                        # A change elsewhere (another device switched off, handed over...) doesn't restart it.
+                        sig = (hw.name, tuple(st.get("color") or ()), st.get("brightness"), st.get("speed"))
+                        if pkey in self.prepared and self.hw_sent.get(key) == sig:
                             continue
                         self.prepared = {k: v for k, v in self.prepared.items() if k[0] != key}
                         self.prepared[pkey] = "hw_effect"
+                        self.hw_sent[key] = sig
                         self.last_sent.pop(key, None)
                         try:
                             self._push_hw_effect(dev, hw, st)
@@ -2291,7 +2322,9 @@ class LightingEngine(threading.Thread):
                             self.log(f"  {dev.name}: {e}")
                             self.broken.add(key)
                         continue
-                    if pkey not in self.prepared:
+                    self.hw_sent.pop(key, None)
+                    fresh = pkey not in self.prepared
+                    if fresh:
                         self.prepared = {k: v for k, v in self.prepared.items() if k[0] != key}
                         self.prepared[pkey] = self._prepare(dev, animated)
                     how = self.prepared[pkey]
@@ -2303,9 +2336,14 @@ class LightingEngine(threading.Thread):
                     # motion blur over this device's own update period, so slower devices fade rather than step
                     period = (ram_cycle / self.FPS) if is_ram else (0.5 if how == "slow" else 1 / self.FPS)
                     cols = compute_colors(st["effect"], st["color"], st["brightness"],
-                                          st["speed"], len(dev.leds), now, offset=idx * 0.07,
+                                          st["speed"], len(dev.leds), 0.0 if held else now, offset=idx * 0.07,
                                           blur=period if animated else 0.0, aa=animated)
-                    if not dev_dirty and self._unchanged(key, cols, is_ram):
+                    if dev_dirty:
+                        # RAM: a change somewhere else marks everything dirty, but rewriting a stick with the
+                        # colours it already shows still costs a bus write and makes some sticks blink.
+                        if is_ram and not fresh and self.last_sent.get(key) == cols:
+                            continue
+                    elif self._unchanged(key, cols, is_ram):
                         continue                    # nothing (visible) changed for this device: don't write
                     self.last_sent[key] = cols
                     try:
