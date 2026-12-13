@@ -5741,16 +5741,60 @@ class App(ctk.CTk):
             try:
                 res = upd.check(APP_VERSION)
             except upd.UpdateError as e:
-                self.log(str(e), "warn" if manual else "info")
-                self.q.put(("call", lambda: self._set_update_status("Couldn't check")))
+                msg = str(e)
+                self.log(msg, "warn" if manual else "info")
+                self.q.put(("call", lambda: (self._set_update_status("Couldn't check"),
+                                             self._show_check_result("Couldn't check for updates", msg, retry=True)
+                                             if manual else None)))
                 return
             finally:
                 self._update_busy = False
             self.log(res.message, "ok" if not res.newer else "info")
-            self.q.put(("call", lambda: (self._set_update_status(
-                f"{res.latest.tag.lstrip('vV')} available" if res.newer else "Up to date"),
-                self._show_update_notice(res, manual) if res.newer else None)))
+            if res.newer:
+                self.q.put(("call", lambda: (self._set_update_status(f"{res.latest.tag.lstrip('vV')} available"),
+                                             self._show_update_notice(res, manual))))
+            else:
+                self.q.put(("call", lambda: (self._set_update_status("Up to date"),
+                                             self._show_check_result(*self._up_to_date_text(res)) if manual else None)))
         threading.Thread(target=work, daemon=True).start()
+
+    @staticmethod
+    def _up_to_date_text(res):
+        """(title, text) for a manual check that found nothing newer, so 'Check now' always visibly answers."""
+        if res.latest is None:
+            return "No releases found", "GitHub has no Central RGB release to offer yet."
+        when = ""
+        try:
+            import datetime
+            d = datetime.date.fromisoformat(getattr(res.latest, "published", "") or "")
+            when = f", released {d:%b} {d.day}, {d.year}"
+        except ValueError:
+            pass
+        return ("You're up to date",
+                f"Central RGB {res.latest.tag.lstrip('vV')}{when} is the newest release, and you have {APP_VERSION}. "
+                "Fixes that are still being tested aren't offered here until they're released.")
+
+    def _show_check_result(self, title, text, retry=False):
+        """The answer to 'Check now' in the same corner card as an update notice: up to date, or why it failed."""
+        self._hide_update_notice()
+        self._update_result = None                        # nothing to install, so a theme change won't re-offer one
+        card = SmoothFrame(self, fg_color=P["CARD"], corner_radius=10, border_width=1, border_color=P["BTN_LINE"])
+        self.update_notice = card
+        self.label(card, title, 13, "bold", anchor="w").pack(fill="x", padx=16, pady=(14, 2))
+        self.update_notice_text = self.label(card, text, 11, color=P["MUTED"], anchor="w", justify="left",
+                                             wraplength=300)
+        self.update_notice_text.pack(fill="x", padx=16)
+        btns = ctk.CTkFrame(card, fg_color="transparent")
+        btns.pack(fill="x", padx=16, pady=(10, 14))
+        if retry:
+            self.update_now_btn = self.primary(btns, "Try again",
+                                               lambda: (self._hide_update_notice(), self._check_updates(manual=True)),
+                                               height=30, width=110)
+            self.update_now_btn.pack(side="right")
+        self.secondary(btns, "Close" if retry else "OK", self._hide_update_notice, height=30,
+                       width=80).pack(side="right", padx=(0, 8) if retry else 0)
+        card.place(relx=1.0, rely=1.0, x=-24, y=-24, anchor="se")
+        card.lift()
 
     def _show_update_notice(self, res, manual=True):
         """Small card in the bottom-right corner: it doesn't block anything and goes away with Later."""
@@ -5835,10 +5879,15 @@ class App(ctk.CTk):
             self.log(f"Updated from {att.get('from')} to {APP_VERSION}.", "ok")
             return
         reason = ""
-        try:
-            reason = upd.install_log_problem(upd.install_log_path().read_text(encoding="utf-8", errors="replace"))
+        try:                    # the helper's own notes first: they say whether setup even ran, and its exit code
+            reason = upd.helper_log_problem(upd.helper_log_path().read_text(encoding="utf-8", errors="replace"))
         except Exception:
             pass
+        if not reason:
+            try:
+                reason = upd.install_log_problem(upd.install_log_path().read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                pass
         self.log(f"The update to {to} didn't install (still on {APP_VERSION})"
                  + (f": {reason}" if reason else ": the installer finished without replacing the files")
                  + ". Download the installer from the release page and run it once.", "bad")
