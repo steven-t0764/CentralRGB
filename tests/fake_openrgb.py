@@ -58,11 +58,18 @@ CORSAIR_VENGEANCE_DDR4_WMI = ["Corsair CMR64GX4M4C3200C16"] * 4
 # Corsair Vengeance RGB PRO DDR4 (part numbers CMW...), the sticks in the owner's PC: two 2x16 GB kits of
 # CMW32GX4M2D3600C18. OpenRGB's "Corsair Vengeance Pro" detector finds them on the SMBus at 0x58-0x5B.
 # Windows reports their maker as "Unknown" (the BIOS leaves it blank).
+# The modes OpenRGB 1.x gives Corsair RGB RAM (its Corsair DRAM controller). There is no Static, Breathing or
+# Off: a still colour goes through "Custom", which rewrites the stick's saved lighting on every write, and
+# "Direct" (plain colour writes) only exists on sticks whose firmware speaks protocol 4 or newer.
+CORSAIR_DRAM_MODES = ("Custom", "Color Shift", "Color Pulse", "Rainbow Wave", "Color Wave", "Visor", "Rain",
+                      "Marquee", "Rainbow", "Sequential")
 CORSAIR_VENGEANCE_PRO_DDR4 = [
     (f"Corsair Vengeance Pro RGB (DIMM {i})", DeviceType.DRAM, "Corsair",
-     [("Corsair Vengeance Pro RGB", 10)], ("Direct", "Static", "Breathing", "Color Shift", "Rainbow Wave", "Off"))
+     [("Corsair Vengeance Pro RGB", 10)], ("Direct",) + CORSAIR_DRAM_MODES)
     for i in range(1, 5)
 ]
+# The same sticks on older firmware (protocol below 4): OpenRGB offers no Direct mode at all.
+CORSAIR_VENGEANCE_PRO_DDR4_OLD_FW = [(n, t, v, z, CORSAIR_DRAM_MODES) for n, t, v, z, _ in CORSAIR_VENGEANCE_PRO_DDR4]
 CORSAIR_VENGEANCE_PRO_DDR4_WMI = ["Unknown CMW32GX4M2D3600C18"] * 4
 
 # A SteelSeries RGB mouse (USB HID, lit by OpenRGB's SteelSeries Rival detector; SteelSeries GG drives it too).
@@ -130,7 +137,7 @@ class FakeDevice:
         self._build_zones()
         self.modes = []
         for i, mname in enumerate(mode_names):
-            direct = mname.lower() == "direct"
+            direct = mname.lower() in ("direct", "custom")     # per-LED colour modes
             self.modes.append(SimpleNamespace(
                 id=i, name=mname, colors=[RGBColor(0, 120, 255)], colors_min=0 if direct else 1,
                 colors_max=0 if direct else 1,
