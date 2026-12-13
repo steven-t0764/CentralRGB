@@ -190,7 +190,7 @@ A background thread pushes frames to every selected device:
 
 **Loading LibreHardwareMonitor (`LHMBackend`)**
 
-1. Downloads the latest LibreHardwareMonitor release (the .NET Framework build) into `%LOCALAPPDATA%\CentralRGB\LHM` the first time.
+1. Downloads the latest LibreHardwareMonitor release (the .NET Framework build) into `%LOCALAPPDATA%\CentralRGB\LHM` the first time, and notes which release it is. A copy older than 0.9.6 (or one downloaded before Central RGB kept that note) is replaced at the next start, because older copies can't reach the motherboard's fan chip through current PawnIO drivers. If the update fails, the old copy is kept and it tries again a day later.
 2. Starts .NET with [pythonnet](https://github.com/pythonnet/pythonnet). It tries `netfx` first, then `coreclr`.
 3. Hooks `AppDomain.AssemblyResolve`, so LibreHardwareMonitor's dependency DLLs load from its own folder.
 4. Turns on the CPU, GPU, motherboard, controller, storage, network and PSU sensors. **RAM temperature sensors are off by default.** LibreHardwareMonitor reads them over the SMBus, the same bus OpenRGB uses for RGB RAM, and polling it makes RGB RAM flicker. You can turn them on in Settings if you don't have RGB RAM.
@@ -205,10 +205,11 @@ PUMP_FLOOR = 70       # anything named "pump" never goes below 70 %
 EMERGENCY_TEMP = 90   # CPU or GPU at 90 °C or more -> every fan to 100 %
 ```
 
-1. Each fan controller is paired with its RPM sensor, and with the **GPU temperature** (GPU fans) or the **CPU temperature** (everything else).
-2. The target speed comes from, in order of priority: the emergency override, then your manual slider, then the active profile's curve.
-3. Speeds **rise instantly** but **fall by at most 4 % a second**, so fans don't rev up and down.
-4. **Auto** hands every fan back to the BIOS. Closing the app does the same.
+1. Each fan controller is paired with its own header's RPM sensor (same header number in LibreHardwareMonitor, then the same name), and with the **GPU temperature** (GPU fans) or the **CPU temperature** (everything else). A fan whose speed can be read but not set is shown **read-only** and never driven.
+2. A **fan check** is written to the activity log whenever the fan list changes: the board, its fan chip, how many fan speeds and controllable headers were found, the LibreHardwareMonitor version, admin rights, PawnIO and other fan programs that are running. When the CPU and case fans are missing or read-only, the Fans page says why.
+3. The target speed comes from, in order of priority: the emergency override, then your manual slider, then the active profile's curve.
+4. Speeds **rise instantly** but **fall by at most 4 % a second**, so fans don't rev up and down.
+5. **Auto** hands every fan back to the BIOS. Closing the app does the same.
 
 | Profile | Fan curve (°C → speed) |
 |---|---|

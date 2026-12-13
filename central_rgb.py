@@ -1951,9 +1951,16 @@ class FanCard(SmoothFrame):
         ctk.CTkLabel(mid, text=" RPM", font=F(11), text_color=P["FAINT"]).pack(side="left", pady=(6, 0))
         self.pct = ctk.CTkLabel(mid, text="", font=ctk.CTkFont(family=MONO, size=11), text_color=P["MUTED"])
         self.pct.pack(side="right")
-        self.slider = Slider(self, from_=hwm.FAN_FLOOR, to=100, height=14, fg_color=P["TRACK"],
-                                    button_color=P["TEXT"], button_hover_color=slider_hover(P["TEXT"]), command=self._slide)
-        self.slider.pack(fill="x", padx=12, pady=(6, 12))
+        self.readonly = bool(fan.get("readonly"))
+        self.slider = None
+        if self.readonly:       # LHM reads this fan's speed but can't set it: no slider to pretend otherwise
+            ctk.CTkLabel(self, text="Speed only - this header can't be controlled", font=F(11),
+                         text_color=P["FAINT"], anchor="w").pack(fill="x", padx=12, pady=(6, 12))
+        else:
+            self.slider = Slider(self, from_=hwm.FAN_FLOOR, to=100, height=14, fg_color=P["TRACK"],
+                                 button_color=P["TEXT"], button_hover_color=slider_hover(P["TEXT"]),
+                                 command=self._slide)
+            self.slider.pack(fill="x", padx=12, pady=(6, 12))
 
     def _slide(self, v):
         self.touched = time.time()
@@ -1965,12 +1972,18 @@ class FanCard(SmoothFrame):
         count_to(self.rpm, rpm, lambda v: f"{v:,.0f}" if v is not None else "—")
         target = f.get("target")
         shown = target if target is not None else f.get("pct")
-        if time.time() - self.touched > 1.5:
+        if self.readonly:
+            self.pct.configure(text="")
+            self.badge.configure(text="Read-only", text_color=P["MUTED"], border_color=P["CARD2"])
+        elif time.time() - self.touched > 1.5:
             self.pct.configure(text=fmt(shown, "%"))
             if shown is not None:
                 self.slider.set(shown)
-        self.slider.configure(progress_color=accent)
-        if f.get("manual") is not None:
+        if self.slider is not None:
+            self.slider.configure(progress_color=accent)
+        if self.readonly:
+            pass
+        elif f.get("manual") is not None:
             self.badge.configure(text="Manual  ↺", text_color=P["TEXT"], border_color=P["BTN_LINE"])
         else:
             self.badge.configure(text="BIOS" if auto else "Curve", text_color=P["MUTED"], border_color=P["CARD2"])
@@ -2023,6 +2036,17 @@ def _zone_sizes(app) -> dict:
         return dict(app.settings.data.get("zone_sizes") or {})
     except Exception:
         return {}
+
+
+def fan_diag_text(report, fans) -> str:
+    """The Fans-page note when some fans show but the motherboard's CPU / case fans are missing or read-only."""
+    reasons = (report or {}).get("reasons") or []
+    if not reasons:
+        return ""
+    readonly = any(f.get("readonly") for f in fans.values())
+    head = ("Your CPU and case fans can't be controlled yet." if readonly
+            else "Your CPU and case fans weren't found - only the ones below.")
+    return head + " " + " ".join(reasons)
 
 
 def plural(n, word, many=None) -> str:
@@ -3642,7 +3666,17 @@ class App(ctk.CTk):
         self.fan_note.pack(fill="x", padx=16, pady=(8, 12))
 
         yield
+        # Why the motherboard's CPU / case fans are missing or read-only (shown only then)
+        self.fan_diag_bar = SmoothFrame(p, fg_color=WARN_BG, corner_radius=8)
+        self.fan_diag_lbl = self.label(self.fan_diag_bar, "", 12, color=WARN_TEXT, anchor="w", justify="left",
+                                       wraplength=600)
+        self.fan_diag_lbl.pack(fill="x", padx=16, pady=10)
+        self.fan_diag_bar.bind("<Configure>", lambda e: self.fan_diag_lbl.configure(
+            wraplength=max(200, int((e.width - 40) / max(ctk.ScalingTracker.get_widget_scaling(self), 0.1)))))
+        self._fan_diag_shown = ""
+        yield
         _sc_fan_area = LightScroll(p, bg=P["BG"])
+        self._fan_scroll = _sc_fan_area
         self.fan_area = _sc_fan_area.inner
         yield
         _sc_fan_area.pack(fill="both", expand=True, pady=(12, 0))
@@ -3694,9 +3728,13 @@ class App(ctk.CTk):
                                          f"reaches {hwm.EMERGENCY_TEMP}°C. Closing the app hands control back to the BIOS.",
                                     text_color=P["MUTED"])
         fans = s["fans"]
+        reasons = (s.get("fan_report") or {}).get("reasons") or []
+        self._show_fan_diag(fan_diag_text(s.get("fan_report"), fans) if fans else "")
         if not fans:
             if s["status"] == "starting":
                 msg = "Loading fan controllers…"
+            elif s["status"] == "ok" and reasons:
+                msg = "No fans found.\n\n" + "\n\n".join(reasons)
             elif s["status"] == "ok":
                 msg = ("No controllable fans were reported. Your motherboard's fan chip may not be supported yet, "
                        "or fans are set to a fixed mode in the BIOS.")
@@ -3717,6 +3755,17 @@ class App(ctk.CTk):
                 self.fan_cards[fid] = c
         for fid, f in fans.items():
             self.fan_cards[fid].update_fan(f, self.accent, prof == "Auto")
+
+    def _show_fan_diag(self, text):
+        bar = getattr(self, "fan_diag_bar", None)
+        if bar is None or text == self._fan_diag_shown:
+            return
+        self._fan_diag_shown = text
+        if text:
+            self.fan_diag_lbl.configure(text=text)
+            bar.pack(fill="x", pady=(12, 0), before=self._fan_scroll)
+        else:
+            bar.pack_forget()
 
     # ---------------------------------------------------------------- Monitor
     def _page_monitor(self, p):

@@ -89,7 +89,7 @@ class TickCostTests(unittest.TestCase):
         self.tick(3)
         snap = self.mon.snapshot()
         self.assertEqual(set(snap), {"status", "msg", "sensors", "fans", "metrics", "hist",
-                                     "profile", "curve", "manual"})
+                                     "profile", "curve", "manual", "fan_report"})
         m = snap["metrics"]
         for key in ("cpu_load", "cores", "ram_used", "ram_total", "ram_pct", "cpu_clock", "net_down",
                     "net_up", "disks", "uptime", "procs"):
