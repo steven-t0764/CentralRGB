@@ -32,6 +32,23 @@ import hw_monitor as hwm  # noqa: E402
 from fake_lhm import FakeLHM  # noqa: E402
 
 OWNER_BOARD, OWNER_CHIP = "MSI B550-A PRO (MS-7C56)", "Nuvoton NCT6687D"
+_patches = []
+
+
+def setUpModule():
+    # The monitor's fan check asks Windows about admin rights, PawnIO and running programs. Pin the answers
+    # so the tests mean the same on a CI runner (no PawnIO there) as anywhere else.
+    from unittest import mock
+    _patches[:] = [mock.patch.object(hwm.eng, "is_admin", lambda: True),
+                   mock.patch.object(hwm.eng, "pawnio_installed", lambda: True),
+                   mock.patch.object(hwm, "running_fan_apps", lambda: [])]
+    for p in _patches:
+        p.start()
+
+
+def tearDownModule():
+    for p in _patches:
+        p.stop()
 
 
 class _Settings:
