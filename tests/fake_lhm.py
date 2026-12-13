@@ -15,6 +15,13 @@ methods as hw_monitor.LHMBackend (open, read, control_min, set_fan, set_default,
 
 Readings drift smoothly so graphs move. Set `cpu_temp` / `gpu_temp` to a number to pin a
 temperature (the fan-safety tests use this); leave them None for the simulated values.
+
+`board` picks what the motherboard's fan chip does (the GPU fan is always there and controllable):
+  "control"  - CPU, pump and case fans readable and controllable (default)
+  "readonly" - their speeds read, but LHM offers no control for them
+  "nofans"   - the chip answers (temperatures, voltages) but reports no fan speeds
+  "nochip"   - LHM sees the motherboard but not its fan chip (unsupported board, chip locked, no PawnIO)
+`board_name` / `chip_name` rename them (e.g. the owner's MSI B550-A PRO with its Nuvoton NCT6687D).
 """
 from __future__ import annotations
 
@@ -34,7 +41,14 @@ FANS = [("CPU Fan", 1900, False), ("AIO Pump", 2800, False), ("Chassis Fan 1", 1
 
 
 class FakeLHM:
-    def __init__(self, seed=7):
+    BOARD_MODES = ("control", "readonly", "nofans", "nochip")
+
+    def __init__(self, seed=7, board="control", board_name=None, chip_name=None):
+        assert board in self.BOARD_MODES, board
+        self.board = board
+        self.board_hw = (board_name or BOARD[0], BOARD[1])
+        self.chip_hw = (chip_name or SUPERIO[0], SUPERIO[1])
+        self.version = "v0.9.6"
         self.rng = random.Random(seed)
         self.t0 = time.time()
         self.controls: dict[str, bool] = {}
@@ -87,19 +101,30 @@ class FakeLHM:
             self._s(GPU, "Clock", "GPU Core", self._wave(2450, 200, 2.3, 20)),
             self._s(GPU, "SmallData", "GPU Memory Used", self._wave(5400, 600, 4.0, 30)),
             self._s(GPU, "SmallData", "GPU Memory Total", 12288.0),
-            self._s(BOARD, "Temperature", "System", self._wave(36, 2, 5.0, 0.3), sub=SUPERIO),
-            self._s(BOARD, "Voltage", "Vcore", self._wave(1.18, 0.03, 1.4, 0.005), sub=SUPERIO),
             self._s(DISK, "Temperature", "Composite Temperature", self._wave(41, 2, 6.0, 0.2)),
             self._s(DISK, "Load", "Used Space", 47.3),
         ]
+        if self.board != "nochip":
+            out += [self._s(self.board_hw, "Temperature", "System", self._wave(36, 2, 5.0, 0.3), sub=self.chip_hw),
+                    self._s(self.board_hw, "Voltage", "Vcore", self._wave(1.18, 0.03, 1.4, 0.005), sub=self.chip_hw)]
         for name, rpm_max, gpu in FANS:
+            if not gpu and self.board in ("nochip", "nofans"):
+                continue
             cid = self._cid(name, gpu)
             pct = self.pct[cid]
-            hw, sub = (GPU, None) if gpu else (BOARD, SUPERIO)
+            hw, sub = (GPU, None) if gpu else (self.board_hw, self.chip_hw)
             out.append(self._s(hw, "Fan", name, rpm_max * pct / 100 + self.rng.uniform(-15, 15), sub=sub))
-            out.append(self._s(hw, "Control", name, pct, sub=sub, sid=cid))
-            self.controls[cid] = True
+            if gpu or self.board == "control":
+                out.append(self._s(hw, "Control", name, pct, sub=sub, sid=cid))
+                self.controls[cid] = True
         return out
+
+    def hardware(self) -> list[dict]:
+        board = {"name": self.board_hw[0], "type": "Motherboard", "subs": []}
+        if self.board != "nochip":
+            board["subs"].append({"name": self.chip_hw[0], "type": "SuperIO"})
+        return [{"name": CPU[0], "type": CPU[1], "subs": []}, {"name": GPU[0], "type": GPU[1], "subs": []},
+                board, {"name": DISK[0], "type": DISK[1], "subs": []}]
 
     def control_min(self, sid) -> float:
         return 0.0

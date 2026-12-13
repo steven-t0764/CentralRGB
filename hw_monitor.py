@@ -23,6 +23,7 @@ import json
 import os
 import platform
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -50,6 +51,16 @@ PRESETS = {             # temperature (°C) -> fan %
     "Performance": [(40, 50), (60, 70), (70, 90), (80, 100)],
     "Max":         [(0, 100), (100, 100)],
 }
+LHM_MIN_VERSION = "0.9.6"   # older copies can't talk to current PawnIO drivers (no motherboard fans, no CPU temps)
+LHM_MARKER = "CentralRGB-download.txt"      # written next to the downloaded LHM: which release it is
+LHM_RETRY_FILE = "CentralRGB-update-failed.txt"
+LHM_RETRY_HOURS = 24        # after a failed update, keep the old copy and don't try again for a day
+BOARD_FAN_TYPES = ("SuperIO", "EmbeddedController")   # where CPU and case fan headers show up in LHM
+# Programs that drive the motherboard's fan chip themselves; two programs on one chip can hide or fight over fans.
+FAN_PROGRAMS = {"fancontrol.exe": "FanControl", "msi.centralserver.exe": "MSI Center",
+                "armourycrate.service.exe": "ASUS Armoury Crate", "aisuite3.exe": "ASUS AI Suite",
+                "gcc.exe": "Gigabyte Control Center", "siv.exe": "Gigabyte SIV", "speedfan.exe": "SpeedFan",
+                "argusmonitor.exe": "Argus Monitor", "icue.exe": "Corsair iCUE", "nzxt cam.exe": "NZXT CAM"}
 PROFILES = ["Auto", "Silent", "Balanced", "Performance", "Max", "Custom"]
 DEFAULT_CURVE = [(35, 30), (55, 45), (70, 70), (82, 100)]
 
@@ -69,7 +80,131 @@ def interp_curve(points, t: float) -> float:
 def _fan_line(f) -> str:
     """'System Fan #1 (Nuvoton NCT6687D, 820 RPM)' for the activity log."""
     rpm = "no RPM reading" if f.get("rpm") is None else f"{f['rpm']:.0f} RPM"
-    return f"{f['name']} ({f['hw']}, {rpm})"
+    return f"{f['name']} ({f['hw']}, {rpm}{', read-only' if f.get('readonly') else ''})"
+
+
+def _version_key(v) -> tuple:
+    """'v0.9.6' -> (0, 9, 6); anything unreadable sorts first."""
+    nums = [int(x) for x in re.findall(r"\d+", str(v or ""))[:3]]
+    return tuple(nums + [0] * (3 - len(nums))) if nums else (-1,)
+
+
+def lhm_needs_update(marker: str | None, failed_at: float | None = None, now: float | None = None) -> bool:
+    """Should the downloaded LibreHardwareMonitor be replaced? Yes when we don't know which release it is
+    (downloaded before Central RGB kept a note) or it's older than LHM_MIN_VERSION - unless an update
+    failed less than LHM_RETRY_HOURS ago (offline: keep the copy we have, don't stall every start)."""
+    now = time.time() if now is None else now
+    if failed_at is not None and 0 <= now - failed_at < LHM_RETRY_HOURS * 3600:
+        return False
+    if not marker:
+        return True
+    return _version_key(marker.split()[0]) < _version_key(LHM_MIN_VERSION)
+
+
+def _pair_index(sid: str) -> str | None:
+    """'/lpc/nct6687d/0/fan/2' and '/lpc/nct6687d/0/control/2' are the same header: '/lpc/nct6687d/0|2'."""
+    parts = str(sid).rstrip("/").split("/")
+    if len(parts) >= 3 and parts[-1].isdigit() and parts[-2] in ("fan", "control"):
+        return "/".join(parts[:-2]) + "|" + parts[-1]
+    return None
+
+
+def _plain_name(name: str) -> str:
+    """'Fan Control #1' and 'Fan #1' name the same header."""
+    return " ".join(w for w in str(name).lower().replace("control", " ").split())
+
+
+def pair_fans(rpms: list[dict], ctrls: list[dict]) -> tuple[dict, list[dict]]:
+    """Match each fan-speed control to its RPM reading (same header index in LHM's ids, then the same name,
+    then what's left in order). Returns ({control id: rpm sensor or None}, rpm sensors with no control)."""
+    left = list(rpms)
+    pairs: dict[str, dict | None] = {}
+    for how in ("index", "name"):
+        for c in ctrls:
+            if c["id"] in pairs:
+                continue
+            for r in left:
+                if (how == "index" and _pair_index(c["id"]) and _pair_index(c["id"]) == _pair_index(r["id"])) or \
+                        (how == "name" and _plain_name(c["name"]) == _plain_name(r["name"])):
+                    pairs[c["id"]] = r
+                    left.remove(r)
+                    break
+    for c in ctrls:            # ids without a header number: fall back to the order LHM lists them in
+        if c["id"] not in pairs:
+            spare = None if _pair_index(c["id"]) else next((r for r in left if _pair_index(r["id"]) is None), None)
+            if spare is not None:
+                left.remove(spare)
+            pairs[c["id"]] = spare
+    return pairs, left
+
+
+def running_fan_apps() -> list[str]:
+    """Other fan programs that are running (names), e.g. ['MSI Center']."""
+    found = []
+    try:
+        for p in psutil.process_iter(["name"]):
+            app = FAN_PROGRAMS.get(str(p.info.get("name") or "").lower())
+            if app and app not in found:
+                found.append(app)
+    except Exception:
+        pass
+    return found
+
+
+def fan_report(sensors, fans, hardware=None, *, admin=True, pawnio=True, lhm_version=None, fan_apps=()) -> dict:
+    """Why case / CPU fans are (or aren't) there, in plain words.
+
+    sensors: what the backend read; fans: what _fan_logic made of it; hardware: [{name, type, subs}] when the
+    backend lists it. Returns {board, chips, board_fans, board_controls, readonly, reasons, summary}; reasons is
+    empty when the motherboard's fan headers are found and controllable."""
+    board = next((h["name"] for h in hardware or () if h.get("type") == "Motherboard"), None)
+    chips = []
+    for h in hardware or ():
+        for sub in h.get("subs", ()):
+            if sub.get("type") in BOARD_FAN_TYPES and sub["name"] not in chips:
+                chips.append(sub["name"])
+    for s in sensors:
+        if s["hw_type"] in BOARD_FAN_TYPES:
+            board = board or s["hw"]
+            chip = s["sub"] or s["hw"]
+            if chip not in chips:
+                chips.append(chip)
+    on_board = [s for s in sensors if s["hw_type"] in BOARD_FAN_TYPES]
+    board_fans = sum(1 for s in on_board if s["type"] == "Fan")
+    board_controls = sum(1 for f in fans.values() if not f.get("readonly") and f.get("hw") in chips)
+    readonly = sum(1 for f in fans.values() if f.get("readonly"))
+    ver = f" {lhm_version}" if lhm_version else ""
+    reasons = []
+    if not board_controls:
+        if not admin:
+            reasons.append("Central RGB isn't running as administrator, so it can't reach the motherboard's fan "
+                           "chip. Right-click Central RGB > Run as administrator.")
+        if not pawnio:
+            reasons.append("The PawnIO driver isn't installed. The motherboard's fan chip is only reachable through "
+                           "it: Settings > Install PawnIO, then restart Windows.")
+        apps = ", ".join(fan_apps)
+        if not chips:
+            if admin and pawnio:
+                reasons.append(f"LibreHardwareMonitor{ver} found {board or 'your motherboard'} but not the chip its "
+                               "CPU and case fan headers are on. Either the board is newer than this version knows, "
+                               "or another program has the chip locked." +
+                               (f" Running now: {apps} - close it and restart Central RGB." if apps else ""))
+        elif not board_fans:
+            reasons.append(f"The fan chip ({', '.join(chips)}) answered but reports no fan speeds. Check the fans are "
+                           "on the CPU_FAN / SYS_FAN headers (a fan hub needs its speed wire on one of them) and "
+                           "that the headers aren't disabled in the BIOS.")
+        else:
+            reasons.append(f"The fan chip ({', '.join(chips)}) reports your fan speeds, but LibreHardwareMonitor{ver} "
+                           "can't change them on this board, so they're shown read-only." +
+                           (f" {apps} is running and may be holding them - close it and restart Central RGB."
+                            if apps else ""))
+    yn = {True: "yes", False: "no"}
+    summary = (f"Fan check: board {board or 'not found'}; fan chip {', '.join(chips) or 'not found'}; "
+               f"{board_fans} fan speed(s), {board_controls} controllable; LibreHardwareMonitor "
+               f"{lhm_version or 'version unknown'}; administrator {yn[bool(admin)]}; PawnIO {yn[bool(pawnio)]}"
+               + (f"; other fan programs running: {', '.join(fan_apps)}" if fan_apps else ""))
+    return {"board": board, "chips": chips, "board_fans": board_fans, "board_controls": board_controls,
+            "readonly": readonly, "reasons": reasons, "summary": summary}
 
 class LHMBackend:
     """Thin wrapper around LibreHardwareMonitorLib. Only call from the monitor thread."""
@@ -79,6 +214,8 @@ class LHMBackend:
         self.ram_temps = ram_temps   # DIMM temps are read over the SMBus, which RGB RAM also uses
         self.computer = None
         self.controls = {}   # sensor id -> IControl
+        self.version = None  # which LibreHardwareMonitor release is loaded, e.g. "v0.9.6"
+        self.hw_list: list[dict] = []   # [{name, type, subs: [{name, type}]}], also chips that report no sensors
 
     # ---------- install / load
     @staticmethod
@@ -94,7 +231,7 @@ class LHMBackend:
         return None
 
     def _download(self):
-        url = LHM_FALLBACK
+        url, tag = LHM_FALLBACK, "v0.9.6"
         try:
             req = urllib.request.Request(LHM_API, headers={"User-Agent": eng.APP_NAME,
                                                            "Accept": "application/vnd.github+json"})
@@ -104,6 +241,7 @@ class LHMBackend:
             plain = [a for a in zips if "net." not in a["name"].lower()]
             if plain or zips:
                 url = (plain or zips)[0]["browser_download_url"]
+                tag = rel.get("tag_name") or tag
         except Exception as e:
             self.log(f"Couldn't check the latest LibreHardwareMonitor ({e}); using v0.9.6.")
         self.log(f"Downloading hardware-monitor components: {url}")
@@ -121,6 +259,39 @@ class LHMBackend:
                     raise RuntimeError(f"Unsafe path in zip: {m}")
             z.extractall(dest)
         tmp.unlink(missing_ok=True)
+        (dest / LHM_MARKER).write_text(f"{tag}\n{url}\n", encoding="utf-8")
+
+    def _read_marker(self) -> str | None:
+        try:
+            return (self.lhm_dir() / LHM_MARKER).read_text(encoding="utf-8").strip() or None
+        except Exception:
+            return None
+
+    def _update_if_old(self, dll):
+        """Replace a downloaded LibreHardwareMonitor that's too old (or of unknown age) for current PawnIO
+        drivers. Old copies load fine but can't open the motherboard's fan chip, so case and CPU fans and
+        CPU temperatures go missing without an error. A failed update keeps the old copy."""
+        if self.lhm_dir() not in dll.parents:          # a copy shipped next to the app is left alone
+            return dll
+        retry = self.lhm_dir().parent / LHM_RETRY_FILE
+        try:
+            failed_at = float(retry.read_text().strip())
+        except Exception:
+            failed_at = None
+        if not lhm_needs_update(self._read_marker(), failed_at):
+            return dll
+        self.log(f"Updating LibreHardwareMonitor (the copy here is older than {LHM_MIN_VERSION} or of unknown "
+                 "version; older copies can miss the motherboard's fans).")
+        try:
+            self._download()
+            retry.unlink(missing_ok=True)
+        except Exception as e:
+            self.log(f"Couldn't update LibreHardwareMonitor ({e}); using the copy already here.")
+            try:
+                retry.write_text(str(time.time()))
+            except Exception:
+                pass
+        return self._find_dll() or dll
 
     def open(self):
         if not eng.IS_WIN:
@@ -131,7 +302,11 @@ class LHMBackend:
             dll = self._find_dll()
             if not dll:
                 raise RuntimeError("LibreHardwareMonitorLib.dll not found in the download.")
+        else:
+            dll = self._update_if_old(dll)
         dll_dir = dll.parent
+        if self.lhm_dir() in dll.parents:
+            self.version = (self._read_marker() or "").split("\n")[0] or None
 
         from pythonnet import load
         last_err = None
@@ -175,17 +350,28 @@ class LHMBackend:
                 pass
         c.Open()
         self.computer = c
-        self.log(f"Hardware monitor loaded ({dll_dir.name}).")
+        if not self.version:
+            try:
+                from System.Diagnostics import FileVersionInfo
+                self.version = str(FileVersionInfo.GetVersionInfo(str(dll)).ProductVersion).split("+")[0] or None
+            except Exception:
+                pass
+        self.log(f"Hardware monitor loaded (LibreHardwareMonitor {self.version or 'version unknown'}).")
 
     # ---------- reading
     def read(self) -> list[dict]:
         out = []
         self.controls.clear()
+        hw_list = []
 
         def walk(hw, parent_name=None):
             hw.Update()
             hw_name = str(hw.Name)
             hw_type = str(hw.HardwareType)
+            if parent_name is None:
+                hw_list.append({"name": hw_name, "type": hw_type, "subs": []})
+            elif hw_list:
+                hw_list[-1]["subs"].append({"name": hw_name, "type": hw_type})
             for s in hw.Sensors:
                 v = s.Value
                 sid = str(s.Identifier)
@@ -202,7 +388,12 @@ class LHMBackend:
 
         for hw in self.computer.Hardware:
             walk(hw)
+        self.hw_list = hw_list
         return out
+
+    def hardware(self) -> list[dict]:
+        """What LHM found, chips included even when they report nothing (for the fan check)."""
+        return list(self.hw_list)
 
     def control_min(self, sid) -> float:
         try:
@@ -243,6 +434,8 @@ class ProcBackend:
         self.cmd = cmd
         self.proc = None
         self.controls: dict[str, float] = {}   # control sensor id -> minimum allowed %
+        self.version = None
+        self.hw_list: list[dict] = []
         self.lock = threading.Lock()
 
     def _command(self):
@@ -279,12 +472,16 @@ class ProcBackend:
                                      # below-normal priority: the helper can never starve the window
                                      creationflags=eng.NO_WINDOW | (0x00004000 if eng.IS_WIN else 0),
                                      env=eng.child_env())
-        self._send({"cmd": "open"})
+        self.version = self._send({"cmd": "open"}).get("version")
 
     def read(self) -> list[dict]:
         r = self._send({"cmd": "read"})
         self.controls = r.get("controls", {})
+        self.hw_list = r.get("hardware", [])
         return r.get("sensors", [])
+
+    def hardware(self) -> list[dict]:
+        return list(self.hw_list)
 
     def control_min(self, sid) -> float:
         return float(self.controls.get(sid, 0.0))
@@ -311,6 +508,10 @@ class ProcBackend:
                 self.proc.kill()
             except Exception:
                 pass
+        try:
+            self.proc.stdout.close()
+        except Exception:
+            pass
 
 
 def _std_stream(which: int, mode: str):
@@ -341,10 +542,12 @@ def sensor_worker(backend=None):
                 cmd = req.get("cmd")
                 if cmd == "open":
                     b.open()
-                    reply({"ok": True})
+                    reply({"ok": True, "version": getattr(b, "version", None)})
                 elif cmd == "read":
                     sensors = b.read()
-                    reply({"sensors": sensors, "controls": {k: b.control_min(k) for k in b.controls}})
+                    hw = b.hardware() if hasattr(b, "hardware") else []
+                    reply({"sensors": sensors, "controls": {k: b.control_min(k) for k in b.controls},
+                           "hardware": hw})
                 elif cmd == "set":
                     b.set_fan(req["id"], req["pct"])
                     touched.add(req["id"])
@@ -381,7 +584,8 @@ class HardwareMonitor(threading.Thread):
         self.status = "starting"
         self.status_msg = "Loading sensors…"
         self.sensors: list[dict] = []
-        self.fans: dict[str, dict] = {}     # control sensor id -> fan info
+        self.fans: dict[str, dict] = {}     # control sensor id (or RPM sensor id when read-only) -> fan info
+        self.fan_report: dict = {}          # fan_report(): why case / CPU fans are or aren't found
         self.metrics: dict = {}
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=90))
         fan_cfg = settings.data.setdefault("fans", {})
@@ -399,7 +603,8 @@ class HardwareMonitor(threading.Thread):
             return {"status": self.status, "msg": self.status_msg, "sensors": list(self.sensors),
                     "fans": {k: dict(v) for k, v in self.fans.items()}, "metrics": dict(self.metrics),
                     "hist": {k: list(v) for k, v in self.hist.items()},
-                    "profile": self.profile, "curve": list(self.curve), "manual": dict(self.manual)}
+                    "profile": self.profile, "curve": list(self.curve), "manual": dict(self.manual),
+                    "fan_report": dict(self.fan_report)}
 
     def set_profile(self, name):
         self.cmds.put(("profile", name))
@@ -479,13 +684,14 @@ class HardwareMonitor(threading.Thread):
         self._derive(sensors, m)
         fans = self._fan_logic(sensors, m) if self.backend else {}
         ids = tuple(sorted(fans))
-        if ids != getattr(self, "_fans_logged", None):     # log the fan list once, and whenever it changes
+        if self.backend and ids != getattr(self, "_fans_logged", None):  # check once, and when the fan list changes
             self._fans_logged = ids
             if fans:
                 self.log("Fans found: " + "; ".join(_fan_line(f) for f in fans.values()))
-            elif self.backend:
-                self.log("No controllable fans found (the motherboard's fan chip isn't supported, or PawnIO / "
-                         "administrator rights are missing).")
+            report = self._check_fans(sensors, fans)
+            self.log(report["summary"] + "".join(f"\n  - {r}" for r in report["reasons"]))
+            with self.lock:
+                self.fan_report = report
         with self.lock:
             self.sensors = sensors
             self.metrics = m
@@ -494,6 +700,16 @@ class HardwareMonitor(threading.Thread):
                       "disk_read", "disk_write"):
                 if m.get(k) is not None:
                     self.hist[k].append(m[k])
+
+    def _check_fans(self, sensors, fans) -> dict:
+        try:
+            hardware = self.backend.hardware() if hasattr(self.backend, "hardware") else None
+        except Exception:
+            hardware = None
+        return fan_report(sensors, fans, hardware, admin=eng.is_admin() if eng.IS_WIN else True,
+                          pawnio=eng.pawnio_installed() if eng.IS_WIN else True,
+                          lhm_version=getattr(self.backend, "version", None),
+                          fan_apps=running_fan_apps() if eng.IS_WIN else ())
 
     def _basic_metrics(self) -> dict:
         m = {"cpu_load": psutil.cpu_percent(None), "cores": psutil.cpu_percent(None, percpu=True)}
@@ -591,11 +807,15 @@ class HardwareMonitor(threading.Thread):
         m["fan_emergency"] = emergency
         for key, group in by_hw.items():
             rpms = [s for s in group if s["type"] == "Fan"]
-            ctrls = [s for s in group if s["type"] == "Control"]
-            for i, c in enumerate(ctrls):
-                if c["id"] not in self.backend.controls:
-                    continue
-                rpm = next((r for r in rpms if r["name"] == c["name"]), rpms[i] if i < len(rpms) else None)
+            ctrls = [s for s in group if s["type"] == "Control" and s["id"] in self.backend.controls]
+            pairs, unpaired = pair_fans(rpms, ctrls)
+            for r in unpaired:      # a fan LHM can read but not set: still shown (read-only), never driven
+                fans[r["id"]] = {"id": r["id"], "name": r["name"], "hw": r["sub"] or r["hw"],
+                                 "src": "gpu" if r["hw_type"].startswith("Gpu") else "cpu", "rpm": r["value"],
+                                 "pct": None, "controlled": False, "last": None, "manual": None, "target": None,
+                                 "readonly": True}
+            for c in ctrls:
+                rpm = pairs.get(c["id"])
                 src = "gpu" if c["hw_type"].startswith("Gpu") else "cpu"
                 old = prev.get(c["id"], {})
                 f = {"id": c["id"], "name": c["name"], "hw": c["sub"] or c["hw"], "src": src,
