@@ -209,6 +209,82 @@ class Apply(unittest.TestCase):
         self.assertIn("installer/*.exe", wf)                     # the stable latest-download names stay
 
 
+class HelperSaysWhatHappened(unittest.TestCase):
+    """'Update now' could close the app and come back on the old version with nothing to say why. The helper now
+    notes each step in helper.log (app closed, setup started, setup's exit code), and the next start uses it."""
+
+    def script(self, kind="installed"):
+        new = "C:/Temp/CentralRGB-Setup-update.exe" if kind == "installed" else "C:/x/Central RGB.exe.new"
+        return upd.helper_script(kind, 4321, Path(new), "C:/Program Files/Central RGB/Central RGB.exe")
+
+    def test_installer_steps_are_logged_in_order(self):
+        s = self.script()
+        self.assertTrue(s.startswith("Wait-Process -Id 4321"))
+        self.assertIn(str(upd.helper_log_path()), s)
+        closed, start, code = s.index("'app closed'"), s.index("'starting setup'"), s.index("'setup exit code: '")
+        self.assertLess(closed, start)
+        self.assertLess(start, s.index("Start-Process -FilePath"))
+        self.assertLess(s.index("Start-Process -FilePath"), code)
+        self.assertIn("-Wait -PassThru", s)
+        self.assertIn("$p.ExitCode", s)
+        self.assertIn("catch {", s)                                       # setup that can't start is noted too
+        self.assertLess(s.index("Remove-Item -LiteralPath " + "'" + str(upd.install_log_path())),
+                        start)                                             # an old setup log is never read as new
+
+    def test_portable_swap_is_logged(self):
+        s = self.script("portable")
+        self.assertIn("'swapped'", s)
+        self.assertIn("'swap failed'", s)
+
+    def test_no_double_quoted_powershell_strings_from_the_log_lines(self):
+        s = self.script()
+        self.assertNotIn('"setup', s)
+        self.assertNotIn('"error', s)
+
+    def test_setup_exit_codes_in_words(self):
+        self.assertEqual(upd.setup_exit_reason(0), "")
+        self.assertIn("couldn't replace", upd.setup_exit_reason(7))
+        self.assertIn("restart", upd.setup_exit_reason(8))
+        self.assertIn("error code 42", upd.setup_exit_reason(42))
+        self.assertEqual(upd.setup_exit_reason("nonsense"), "")
+
+    def test_helper_log_reasons(self):
+        p = upd.helper_log_problem
+        self.assertEqual(p(""), "")
+        self.assertIn("before it could start setup", p("helper started\n"))
+        self.assertIn("setup never started", p("helper started\napp closed\n"))
+        self.assertIn("didn't report back", p("helper started\napp closed\nstarting setup\n"))
+        self.assertIn("couldn't replace", p("app closed\nstarting setup\nsetup exit code: 7\n"))
+        self.assertEqual(p("app closed\nstarting setup\nsetup exit code: 0\n"), "")
+        self.assertIn("Access denied", p("app closed\nstarting setup\nerror: setup could not be started: Access denied\n"))
+        self.assertIn("couldn't replace the old one", p("app closed\nswap failed\n"))
+        self.assertEqual(p("app closed\nswapped\n"), "")
+
+    @unittest.skipIf(os.name == "nt", "checks the non-Windows behaviour")
+    def test_helper_leaves_a_job_when_it_can_and_still_starts_when_it_cant(self):
+        calls = []
+
+        def popen(cmd, **kw):
+            calls.append(kw["creationflags"])
+            if kw["creationflags"] & upd.CREATE_BREAKAWAY_FROM_JOB:
+                raise PermissionError("Access is denied")             # the job doesn't allow breakaway
+            return mock.Mock()
+        log = Path(tempfile.mkdtemp()) / "helper.log"
+        with mock.patch.object(upd, "IS_WIN", True), mock.patch.object(upd.subprocess, "Popen", popen), \
+                mock.patch.object(upd, "helper_log_path", lambda: log):
+            upd.start_apply("installed", Path("C:/t/setup.exe"), exe="C:/P/Central RGB.exe", env={})
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0] & upd.CREATE_BREAKAWAY_FROM_JOB)
+        self.assertFalse(calls[1] & upd.CREATE_BREAKAWAY_FROM_JOB)
+        self.assertEqual(log.read_text(encoding="utf-8").strip(), "helper started")   # fresh log per attempt
+
+    def test_release_date_is_read(self):
+        gh = FakeGitHub()
+        for r in gh.releases:
+            r["published_at"] = "2026-12-03T04:26:36Z"
+        self.assertEqual(upd.latest_release(opener=gh).published, "2026-12-03")
+
+
 class AutoCheckSetting(unittest.TestCase):
     def test_default_on_and_once_a_day(self):
         now = time.time()
@@ -324,6 +400,79 @@ class VerifyAfterUpdate(unittest.TestCase):
         cr.App._verify_last_update(app)
         self.assertEqual((logs, shown), ([], []))
 
+
+    def test_helper_log_reason_comes_first(self):
+        cr = self.cr
+        d = Path(tempfile.mkdtemp())
+        (d / "helper.log").write_text("helper started\napp closed\nstarting setup\nsetup exit code: 7\n", encoding="utf-8")
+        (d / "install.log").write_text("x   Access is denied.\n", encoding="utf-8")
+        app, data, logs, shown = self.stand_in({"from": cr.APP_VERSION, "to": "99.0.0"})
+        with mock.patch.object(upd, "helper_log_path", lambda: d / "helper.log"), \
+                mock.patch.object(upd, "install_log_path", lambda: d / "install.log"):
+            cr.App._verify_last_update(app)
+        self.assertIn("couldn't replace", shown[0][2])
+
+
+class CheckNowAlwaysAnswers(unittest.TestCase):
+    """Pressing 'Check now' used to change only a small grey label when there was nothing new, so it looked like
+    the button did nothing. Up to date and failed checks now get the same corner card as an update."""
+
+    @classmethod
+    def setUpClass(cls):
+        import central_rgb as cr
+        cls.cr = cr
+
+    def run_check(self, opener, manual=True):
+        cr = self.cr
+        calls, statuses = [], []
+        app = types.SimpleNamespace(
+            log=lambda *a: None, q=types.SimpleNamespace(put=lambda item: item[1]()),
+            _set_update_status=statuses.append,
+            _show_check_result=lambda *a, **k: calls.append(("result", a, k)),
+            _show_update_notice=lambda *a: calls.append(("update", a, {})),
+            _up_to_date_text=cr.App._up_to_date_text)
+        real_check = upd.check
+        with mock.patch.object(upd, "check", lambda cur: real_check(cur, opener=opener)), \
+                mock.patch.object(cr.threading, "Thread", lambda target, daemon: types.SimpleNamespace(start=target)):
+            cr.App._check_updates(app, manual=manual)
+        return calls, statuses
+
+    def test_up_to_date_is_said_out_loud(self):
+        gh = FakeGitHub(latest="v" + self.cr.APP_VERSION)
+        calls, statuses = self.run_check(gh)
+        self.assertEqual(statuses[-1], "Up to date")
+        kind, (title, text), _ = calls[-1]
+        self.assertEqual(kind, "result")
+        self.assertIn("up to date", title)
+        self.assertIn(self.cr.APP_VERSION, text)
+        self.assertIn("aren't offered here until they're released", text)
+
+    def test_release_date_reads_like_a_date(self):
+        rel = upd.Release(tag="v2.9.2", version=(2, 9, 2, 1), published="2026-12-03")
+        title, text = self.cr.App._up_to_date_text(upd.CheckResult(current="2.9.2", latest=rel, newer=False))
+        self.assertIn("released Dec 3, 2026", text)
+        rel.published = ""
+        self.assertNotIn("released Dec", self.cr.App._up_to_date_text(
+            upd.CheckResult(current="2.9.2", latest=rel, newer=False))[1])
+
+    def test_failed_check_says_why_and_offers_try_again(self):
+        gh = FakeGitHub()
+        gh.offline = True
+        calls, statuses = self.run_check(gh)
+        self.assertEqual(statuses[-1], "Couldn't check")
+        kind, (title, text), kw = calls[-1]
+        self.assertEqual(kind, "result")
+        self.assertIn("offline", text)
+        self.assertTrue(kw.get("retry"))
+
+    def test_newer_version_still_offers_update_now(self):
+        calls, statuses = self.run_check(FakeGitHub(latest="v99.0.0"))
+        self.assertEqual(calls[-1][0], "update")
+        self.assertEqual(statuses[-1], "99.0.0 available")
+
+    def test_automatic_check_stays_quiet_when_nothing_is_new(self):
+        calls, _ = self.run_check(FakeGitHub(latest="v" + self.cr.APP_VERSION), manual=False)
+        self.assertEqual(calls, [])
 
 if __name__ == "__main__":
     unittest.main()
