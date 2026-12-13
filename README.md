@@ -183,6 +183,7 @@ A background thread pushes frames to every selected device:
 
 - Each device is switched to its most controllable mode, in this order: `Direct`, then `Custom`, then `Static`.
 - Devices that take **per-LED colors** are updated at **30 frames per second**. Devices that only take one color per mode (some RAM, for example) are limited to 2 updates a second, because they're slow to change.
+- RGB RAM is only streamed frame by frame when OpenRGB gives it a `Direct` mode. Corsair RAM without one (older firmware) only takes colours through `Custom`, which rewrites the stick's saved lighting on every write, so there Breathing, Color Cycle and Rainbow Wave run in the stick's own modes and other effects are held as one still frame, written once per change. RAM that already shows the right colours isn't rewritten when something else changes.
 - A device that throws an error is skipped until the next rescan, so one bad device can't stall the rest.
 - `compute_colors()` produces every effect from color, brightness, speed and time. **Rainbow Wave** shifts the hue across each device's LEDs and offsets each device slightly, so the colors flow from one device to the next.
 - **Save to hardware** writes the current static color into each device's own memory where supported, so it stays even with the app closed.
