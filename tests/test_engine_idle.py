@@ -11,8 +11,15 @@ The lighting loop is cheap when nothing moves: with a still colour it stops work
 frame and ticks slowly, but a change still reaches the devices within one frame.
 While animating it keeps a steady frame rate (it sleeps what is left of the frame, not a fixed 1/FPS).
 
+Working out the colours is cheaper but gives exactly the same colours as before: every effect's output is
+checked against fingerprints taken from the code before it was sped up (any change to an effect's colours,
+even by one step, changes its fingerprint). Effects that light every LED the same are worked out once per
+frame and copied; the Rainbow Wave hue maths matches colorsys exactly.
+
 Run from the repo root:  python -m unittest discover tests
 """
+import colorsys
+import hashlib
 import sys
 import threading
 import time
@@ -144,6 +151,84 @@ class EngineIdleTests(unittest.TestCase):
         e.join(2)
         self.assertFalse(e.is_alive())
         self.assertLess(time.perf_counter() - t0, 0.2)
+
+
+# sha256 (first 16 hex digits) of compute_colors' output for each effect over the cases in _fingerprint(),
+# taken from the code before the colour maths was sped up. Update only for a deliberate change to an effect.
+GOLDEN = {
+    'Static': '80e0666f042b7f03',
+    'Breathing': 'dde8bc4da26a1eae',
+    'Color Cycle': 'ef36e3c8b35ce8aa',
+    'Rainbow Wave': '071fcd27462d9e6a',
+    'Tide': '6c515ddf42e81046',
+    'Drizzle': '97832f06b7ee70d3',
+    'Sweep': '2e12d1bc4997982d',
+    'Ember': '13d1b3dcc8a3a6f2',
+    'Pulse': 'b617c317ef2783c7',
+    'Drift': '9453891085362f89',
+    'Volt': 'c052338c115b1d85',
+    'Frost': '39867cfadbcedf8d',
+    'Aurora': '17200910c3488db9',
+    'Supernova': '9d7ba4e456fd48fb',
+    'Cascade': '8a34a0fe5ef32eb5',
+    'Cyberpunk': '1d1eea9a08f25c73',
+    'Magma': '3dc428f8c191a529',
+    'Stardust': '7e87b0d242744148',
+    'Nebula': '49475e2ed902b66e',
+    'Eclipse': '70e5fdbaa10f6d62',
+    'Off': '5c715fb17ca7aaa4',
+    'Calm Water': '6c515ddf42e81046',
+    'custom:Wave': '1c9b051cdadcab7a',
+    'custom:Breathe': '71faa54be70da7a0',
+    'custom:Cycle': '80a84b5f851ab97a',
+    'custom:Pulse': 'b8204b3acc133d24',
+    'custom:Sparkle': '843c42f1499628e4',
+    'custom:Gradient': '014649d0011483c0',
+}
+
+
+def _fingerprint(effect):
+    h = hashlib.sha256()
+    for n in (1, 3, 24, 49, 104):
+        for j in range(12):
+            t = 12345.678 + j * 0.0371
+            for kw in ({}, {"blur": 1 / 30, "aa": True}, {"blur": 0.1333}, {"blur": 0.016, "aa": True, "offset": 0.21}):
+                for br, sp, col in ((100, 50, (150, 0, 255)), (37, 90, (255, 255, 255))):
+                    h.update(repr(eng.compute_colors(effect, col, br, sp, n, t, **kw)).encode())
+    return h.hexdigest()[:16]
+
+
+class ColoursMatchBefore(unittest.TestCase):
+    def tearDown(self):
+        eng.CUSTOM_PRESETS.pop("__test", None)
+
+    def test_every_effect_gives_the_same_colours(self):
+        for effect in eng.EFFECTS + ["Calm Water"]:
+            with self.subTest(effect=effect):
+                self.assertEqual(_fingerprint(effect), GOLDEN[effect])
+
+    def test_every_custom_motion_gives_the_same_colours(self):
+        for motion in ("Wave", "Breathe", "Cycle", "Pulse", "Sparkle", "Gradient"):
+            eng.CUSTOM_PRESETS["__test"] = {"colors": [(255, 0, 0), (0, 255, 0), (0, 0, 255)], "motion": motion}
+            with self.subTest(motion=motion):
+                self.assertEqual(_fingerprint("__test"), GOLDEN["custom:" + motion])
+
+    def test_rainbow_hue_matches_colorsys(self):
+        for i in range(5000):
+            h = i / 4999 * 3 - 1                        # includes negatives, 0, 1 and wrap-around
+            want = tuple(c * 255 for c in colorsys.hsv_to_rgb(h % 1.0, 1, 1))
+            self.assertEqual(eng._hue255(h % 1.0), want, h)
+
+    def test_same_colour_effects_are_worked_out_once(self):
+        for effect in ("Static", "Breathing", "Color Cycle"):
+            self.assertTrue(eng._uniform(effect), effect)
+            full = None
+            with mock.patch.object(eng, "_uniform", lambda e: False):
+                full = eng.compute_colors(effect, (200, 40, 90), 80, 60, 30, 77.7, blur=1 / 30, aa=True)
+            fast = eng.compute_colors(effect, (200, 40, 90), 80, 60, 30, 77.7, blur=1 / 30, aa=True)
+            self.assertEqual(fast, full, effect)
+        for effect in ("Rainbow Wave", "Sweep"):
+            self.assertFalse(eng._uniform(effect), effect)
 
 
 if __name__ == "__main__":
