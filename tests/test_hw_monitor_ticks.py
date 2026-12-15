@@ -201,5 +201,16 @@ class LhmSlowHardware(unittest.TestCase):
         self.assertIn("/lpc/0/control/0", self.b.controls)
 
 
+    def test_hardware_list_keeps_cached_hardware(self):
+        """The fan check's hardware list stays the same between slow refreshes, cached drives included."""
+        self.read()
+        first = self.b.hardware()
+        self.clock[0] += 1.0
+        self.read()
+        second = self.b.hardware()
+        self.assertEqual(first, second)
+        self.assertIn("SSD", [h["name"] for h in second])
+        self.assertEqual([s["name"] for h in second if h["name"] == "Board" for s in h["subs"]], ["Fan chip"])
+
 if __name__ == "__main__":
     unittest.main()
