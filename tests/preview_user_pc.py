@@ -76,4 +76,5 @@ eng.pawnio_installed = lambda: True
 
 import preview  # noqa: E402
 
+preview.BOARD_NAME, preview.CHIP_NAME = "MSI B550-A PRO (MS-7C56)", "Nuvoton NCT6687D"
 preview.main()

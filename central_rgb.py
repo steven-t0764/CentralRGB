@@ -1977,9 +1977,16 @@ class FanCard(SmoothFrame):
         ctk.CTkLabel(mid, text=" RPM", font=F(11), text_color=P["FAINT"]).pack(side="left", pady=(6, 0))
         self.pct = ctk.CTkLabel(mid, text="", font=ctk.CTkFont(family=MONO, size=11), text_color=P["MUTED"])
         self.pct.pack(side="right")
-        self.slider = Slider(self, from_=hwm.FAN_FLOOR, to=100, height=14, fg_color=P["TRACK"],
-                                    button_color=P["TEXT"], button_hover_color=slider_hover(P["TEXT"]), command=self._slide)
-        self.slider.pack(fill="x", padx=12, pady=(6, 12))
+        self.readonly = bool(fan.get("readonly"))
+        self.slider = None
+        if self.readonly:       # LHM reads this fan's speed but can't set it: no slider to pretend otherwise
+            ctk.CTkLabel(self, text="Speed only - this header can't be controlled", font=F(11),
+                         text_color=P["FAINT"], anchor="w").pack(fill="x", padx=12, pady=(6, 12))
+        else:
+            self.slider = Slider(self, from_=hwm.FAN_FLOOR, to=100, height=14, fg_color=P["TRACK"],
+                                 button_color=P["TEXT"], button_hover_color=slider_hover(P["TEXT"]),
+                                 command=self._slide)
+            self.slider.pack(fill="x", padx=12, pady=(6, 12))
 
     def _slide(self, v):
         self.touched = time.time()
@@ -1991,12 +1998,18 @@ class FanCard(SmoothFrame):
         count_to(self.rpm, rpm, lambda v: f"{v:,.0f}" if v is not None else "—")
         target = f.get("target")
         shown = target if target is not None else f.get("pct")
-        if time.time() - self.touched > 1.5:
+        if self.readonly:
+            setw(self.pct, text="")
+            setw(self.badge, text="Read-only", text_color=P["MUTED"], border_color=P["CARD2"])
+        elif time.time() - self.touched > 1.5:
             setw(self.pct, text=fmt(shown, "%"))
             if shown is not None:
                 self.slider.set(shown)
-        setw(self.slider, progress_color=accent)
-        if f.get("manual") is not None:
+        if self.slider is not None:
+            setw(self.slider, progress_color=accent)
+        if self.readonly:
+            pass
+        elif f.get("manual") is not None:
             setw(self.badge, text="Manual  ↺", text_color=P["TEXT"], border_color=P["BTN_LINE"])
         else:
             setw(self.badge, text="BIOS" if auto else "Curve", text_color=P["MUTED"], border_color=P["CARD2"])
@@ -2049,6 +2062,17 @@ def _zone_sizes(app) -> dict:
         return dict(app.settings.data.get("zone_sizes") or {})
     except Exception:
         return {}
+
+
+def fan_diag_text(report, fans) -> str:
+    """The Fans-page note when some fans show but the motherboard's CPU / case fans are missing or read-only."""
+    reasons = (report or {}).get("reasons") or []
+    if not reasons:
+        return ""
+    readonly = any(f.get("readonly") for f in fans.values())
+    head = ("Your CPU and case fans can't be controlled yet." if readonly
+            else "Your CPU and case fans weren't found - only the ones below.")
+    return head + " " + " ".join(reasons)
 
 
 def plural(n, word, many=None) -> str:
@@ -3245,7 +3269,7 @@ class App(ctk.CTk):
 
     # ---------------------------------------------------------------- Devices
     def _page_devices(self, p):
-        h = self.header(p, "Devices", "Every RGB device OpenRGB found. Switch one off to turn its lights off.")
+        h = self.header(p, "Devices", "Every RGB device OpenRGB found. Switch one off to turn its lights off or hand it to its own app.")
         yield
         bar = ctk.CTkFrame(p, fg_color="transparent")
         yield
@@ -3364,6 +3388,11 @@ class App(ctk.CTk):
                              "apps": apps, "detectors": names}
             self.settings["released_info"] = released
             if not names:
+                self.log(f"Central RGB stopped lighting {name or 'the device'}, but couldn't tell which OpenRGB "
+                         f"detector finds it, so OpenRGB may still hold it and {' / '.join(apps) or 'its own app'} "
+                         f"may not get it back. To finish: close Central RGB, open OpenRGB, untick "
+                         f"{name or 'the device'} under Settings > Supported Devices, close OpenRGB and start "
+                         f"Central RGB again.", "warn")
                 return
             shared = [d.name for d in self.engine.devices() if eng.device_key(d) != key
                       and eng.detectors_for_device(self.engine.device_info(eng.device_key(d)) or {}, names) == names]
@@ -3692,7 +3721,17 @@ class App(ctk.CTk):
         self.fan_note.pack(fill="x", padx=16, pady=(8, 12))
 
         yield
+        # Why the motherboard's CPU / case fans are missing or read-only (shown only then)
+        self.fan_diag_bar = SmoothFrame(p, fg_color=WARN_BG, corner_radius=8)
+        self.fan_diag_lbl = self.label(self.fan_diag_bar, "", 12, color=WARN_TEXT, anchor="w", justify="left",
+                                       wraplength=600)
+        self.fan_diag_lbl.pack(fill="x", padx=16, pady=10)
+        self.fan_diag_bar.bind("<Configure>", lambda e: self.fan_diag_lbl.configure(
+            wraplength=max(200, int((e.width - 40) / max(ctk.ScalingTracker.get_widget_scaling(self), 0.1)))))
+        self._fan_diag_shown = ""
+        yield
         _sc_fan_area = LightScroll(p, bg=P["BG"])
+        self._fan_scroll = _sc_fan_area
         self.fan_area = _sc_fan_area.inner
         yield
         _sc_fan_area.pack(fill="both", expand=True, pady=(12, 0))
@@ -3744,9 +3783,13 @@ class App(ctk.CTk):
                                          f"reaches {hwm.EMERGENCY_TEMP}°C. Closing the app hands control back to the BIOS.",
                                     text_color=P["MUTED"])
         fans = s["fans"]
+        reasons = (s.get("fan_report") or {}).get("reasons") or []
+        self._show_fan_diag(fan_diag_text(s.get("fan_report"), fans) if fans else "")
         if not fans:
             if s["status"] == "starting":
                 msg = "Loading fan controllers…"
+            elif s["status"] == "ok" and reasons:
+                msg = "No fans found.\n\n" + "\n\n".join(reasons)
             elif s["status"] == "ok":
                 msg = ("No controllable fans were reported. Your motherboard's fan chip may not be supported yet, "
                        "or fans are set to a fixed mode in the BIOS.")
@@ -3767,6 +3810,17 @@ class App(ctk.CTk):
                 self.fan_cards[fid] = c
         for fid, f in fans.items():
             self.fan_cards[fid].update_fan(f, self.accent, prof == "Auto")
+
+    def _show_fan_diag(self, text):
+        bar = getattr(self, "fan_diag_bar", None)
+        if bar is None or text == self._fan_diag_shown:
+            return
+        self._fan_diag_shown = text
+        if text:
+            self.fan_diag_lbl.configure(text=text)
+            bar.pack(fill="x", pady=(12, 0), before=self._fan_scroll)
+        else:
+            bar.pack_forget()
 
     # ---------------------------------------------------------------- Monitor
     def _page_monitor(self, p):
@@ -5270,6 +5324,9 @@ class App(ctk.CTk):
         if not self.manager.started_by_us() and not self.manager.own_copies():
             if before_launch:
                 before_launch()
+            if why == "handover":            # its config only counts when it starts, and Central RGB can't restart it
+                self.log("OpenRGB was started outside Central RGB, so it wasn't restarted: close OpenRGB fully "
+                         "(also from the tray) and open it again so it stops or starts opening that device.", "warn")
             self._rescan()                   # an OpenRGB you run yourself: just refresh its list
             return
         if not self._ram_guard_allows_restart(why):
@@ -5383,13 +5440,49 @@ class App(ctk.CTk):
                 self.log(f"  {t}: {name} ({leds} LEDs)", "info")
 
     def _toggle_device(self, key, on):
-        """The switch on a device card: its lights on or off."""
+        """The switch on a device card: its lights on or off. Switching off a device that has its own app (a
+        Logitech keyboard and G HUB, say) asks first whether that app should control it instead, because
+        "off" usually means "stop using Central RGB for this"; the answer can hand the device over."""
+        if not on and key not in set(self.settings["excluded"]):
+            choice, name, vendor, apps = self._ask_off_or_hand_over(key)
+            if choice is None:                      # cancelled: the switch goes back on, nothing changes
+                card = next((c for c in self.device_cards if c.key == key), None)
+                if card is not None:
+                    card.set_state(True, card.released)
+                return
+            if choice == "app":
+                self.set_device_controller(key, True, name, vendor)
+                return
         off = set(self.settings.data.get("off_devices", []))
         (off.discard if on else off.add)(key)
         self._apply_off(off)
         card = next((c for c in self.device_cards if c.key == key), None)
         if card is not None:
             card.set_state(on, card.released)
+
+    def _ask_off_or_hand_over(self, key):
+        """For the card switch: ('app' | 'off' | None for cancel, name, vendor, apps). Devices with no app of
+        their own just go dark without a question."""
+        name = next((r[2] for r in getattr(self, "device_rows", []) if r[0] == key), "") or key.split("|", 1)[0]
+        info = None
+        try:
+            info = self.engine.device_info(key)
+        except Exception:
+            pass
+        vendor = (info or {}).get("vendor", "") or ""
+        name = name or (info or {}).get("name", "")
+        apps = eng.apps_for_device(name, vendor)
+        if not apps:
+            return "off", name, vendor, apps
+        who = " / ".join(apps)
+        ans = messagebox.askyesnocancel(
+            f"Turn off {name}",
+            f"Should {who} control {name}'s lighting instead?\n\n"
+            f"Yes  = hand it to {who}: Central RGB and OpenRGB let go of it\n"
+            f"No   = keep it in Central RGB with its lights off\n"
+            f"Cancel = leave it as it is",
+            parent=self)
+        return {True: "app", False: "off"}.get(ans), name, vendor, apps
 
     def _set_all_devices(self, on):
         off = set(self.settings.data.get("off_devices", []))
@@ -5698,16 +5791,60 @@ class App(ctk.CTk):
             try:
                 res = upd.check(APP_VERSION)
             except upd.UpdateError as e:
-                self.log(str(e), "warn" if manual else "info")
-                self.q.put(("call", lambda: self._set_update_status("Couldn't check")))
+                msg = str(e)
+                self.log(msg, "warn" if manual else "info")
+                self.q.put(("call", lambda: (self._set_update_status("Couldn't check"),
+                                             self._show_check_result("Couldn't check for updates", msg, retry=True)
+                                             if manual else None)))
                 return
             finally:
                 self._update_busy = False
             self.log(res.message, "ok" if not res.newer else "info")
-            self.q.put(("call", lambda: (self._set_update_status(
-                f"{res.latest.tag.lstrip('vV')} available" if res.newer else "Up to date"),
-                self._show_update_notice(res, manual) if res.newer else None)))
+            if res.newer:
+                self.q.put(("call", lambda: (self._set_update_status(f"{res.latest.tag.lstrip('vV')} available"),
+                                             self._show_update_notice(res, manual))))
+            else:
+                self.q.put(("call", lambda: (self._set_update_status("Up to date"),
+                                             self._show_check_result(*self._up_to_date_text(res)) if manual else None)))
         threading.Thread(target=work, daemon=True, name="updater").start()
+
+    @staticmethod
+    def _up_to_date_text(res):
+        """(title, text) for a manual check that found nothing newer, so 'Check now' always visibly answers."""
+        if res.latest is None:
+            return "No releases found", "GitHub has no Central RGB release to offer yet."
+        when = ""
+        try:
+            import datetime
+            d = datetime.date.fromisoformat(getattr(res.latest, "published", "") or "")
+            when = f", released {d:%b} {d.day}, {d.year}"
+        except ValueError:
+            pass
+        return ("You're up to date",
+                f"Central RGB {res.latest.tag.lstrip('vV')}{when} is the newest release, and you have {APP_VERSION}. "
+                "Fixes that are still being tested aren't offered here until they're released.")
+
+    def _show_check_result(self, title, text, retry=False):
+        """The answer to 'Check now' in the same corner card as an update notice: up to date, or why it failed."""
+        self._hide_update_notice()
+        self._update_result = None                        # nothing to install, so a theme change won't re-offer one
+        card = SmoothFrame(self, fg_color=P["CARD"], corner_radius=10, border_width=1, border_color=P["BTN_LINE"])
+        self.update_notice = card
+        self.label(card, title, 13, "bold", anchor="w").pack(fill="x", padx=16, pady=(14, 2))
+        self.update_notice_text = self.label(card, text, 11, color=P["MUTED"], anchor="w", justify="left",
+                                             wraplength=300)
+        self.update_notice_text.pack(fill="x", padx=16)
+        btns = ctk.CTkFrame(card, fg_color="transparent")
+        btns.pack(fill="x", padx=16, pady=(10, 14))
+        if retry:
+            self.update_now_btn = self.primary(btns, "Try again",
+                                               lambda: (self._hide_update_notice(), self._check_updates(manual=True)),
+                                               height=30, width=110)
+            self.update_now_btn.pack(side="right")
+        self.secondary(btns, "Close" if retry else "OK", self._hide_update_notice, height=30,
+                       width=80).pack(side="right", padx=(0, 8) if retry else 0)
+        card.place(relx=1.0, rely=1.0, x=-24, y=-24, anchor="se")
+        card.lift()
 
     def _show_update_notice(self, res, manual=True):
         """Small card in the bottom-right corner: it doesn't block anything and goes away with Later."""
@@ -5792,10 +5929,15 @@ class App(ctk.CTk):
             self.log(f"Updated from {att.get('from')} to {APP_VERSION}.", "ok")
             return
         reason = ""
-        try:
-            reason = upd.install_log_problem(upd.install_log_path().read_text(encoding="utf-8", errors="replace"))
+        try:                    # the helper's own notes first: they say whether setup even ran, and its exit code
+            reason = upd.helper_log_problem(upd.helper_log_path().read_text(encoding="utf-8", errors="replace"))
         except Exception:
             pass
+        if not reason:
+            try:
+                reason = upd.install_log_problem(upd.install_log_path().read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                pass
         self.log(f"The update to {to} didn't install (still on {APP_VERSION})"
                  + (f": {reason}" if reason else ": the installer finished without replacing the files")
                  + ". Download the installer from the release page and run it once.", "bad")

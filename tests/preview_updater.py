@@ -12,7 +12,8 @@ GitHub replaced by tests/fake_github.py (no network).
 
     xvfb-run -a -s "-screen 0 1300x840x24" python3 tests/preview_updater.py [output folder]
 
-Saves updates_settings.png, update_notice.png and update_notice_settings.png (tests/preview_out/ by default).
+Saves updates_settings.png, update_notice.png, update_notice_settings.png, check_up_to_date.png, check_failed.png and
+update_failed.png (tests/preview_out/ by default).
 """
 from __future__ import annotations
 
@@ -71,7 +72,30 @@ def main():
     def home():
         app.show_page("Home")
         app._show_update_notice(app._update_result)
-        app.after(1000, lambda: (grab("update_notice.png"), finish()))
+        app.after(1000, lambda: (grab("update_notice.png"), up_to_date()))
+
+    def up_to_date():                         # 'Check now' with nothing newer: a card says so
+        app._hide_update_notice()
+        gh.releases = [r for r in gh.releases if r["tag_name"] == "v2.9.0"]
+        gh.releases[0]["tag_name"] = "v" + app_mod.APP_VERSION
+        gh.releases[0]["published_at"] = "2026-12-03T04:26:36Z"
+        app._check_updates(manual=True)
+        app.after(1500, shot_up_to_date)
+
+    def shot_up_to_date():
+        if getattr(app, "update_notice", None) is None:
+            problems.append("no card after an up-to-date check")
+        grab("check_up_to_date.png")
+        gh.offline = True
+        app._check_updates(manual=True)
+        app.after(1500, shot_offline)
+
+    def shot_offline():
+        if getattr(app, "update_notice", None) is None:
+            problems.append("no card after a failed check")
+        grab("check_failed.png")
+        app._show_update_failed_notice("2.9.3", upd.RELEASES_PAGE, upd.setup_exit_reason(7))
+        app.after(800, lambda: (grab("update_failed.png"), finish()))
 
     def finish():
         try:

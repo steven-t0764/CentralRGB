@@ -11,7 +11,8 @@ Preview turning a device off and handing one to another app, on the simulated de
 
     xvfb-run -a -s "-screen 0 1300x840x24" python3 tests/preview_device_control.py [out]
 
-Saves devices.png (one device's lights off, the keyboard handed to its app), device-who.png (the keyboard's
+Saves devices-off-question.png (the question the switch asks when a device with its own app is switched off),
+devices.png (one device's lights off, the keyboard handed to its app), device-who.png (the keyboard's
 page with "Who controls it" set to Another app) and devices-left.png (a G915 X that OpenRGB was told to leave
 alone, listed under "Left to other apps" so it can be taken back).
 """
@@ -36,18 +37,25 @@ def main():
         from PIL import ImageGrab
         app.update()
         x, y = app.winfo_rootx(), app.winfo_rooty()
-        ImageGrab.grab((x, y, x + app.winfo_width(), y + app.winfo_height())).save(out / f"{name}.png")
+        # the whole screen, cut to the window, so a dialog on top of it is in the picture too
+        ImageGrab.grab().crop((x, y, x + app.winfo_width(), y + app.winfo_height())).save(out / f"{name}.png")
         print("  " + name + ".png")
 
     def key_of(kind):
         return next(r for r in app.device_rows if r[1] == kind)
 
     def setup():
+        from unittest import mock
         app.show_page("Devices")
         mouse = key_of("Mouse")
-        app._toggle_device(mouse[0], False)                     # mouse lights off
-        kb = key_of("Keyboard")
-        app.set_device_controller(kb[0], True, kb[2], "Razer")   # keyboard handed to its app
+        with mock.patch.object(app_mod.messagebox, "askyesnocancel", lambda *a, **k: False):
+            app._toggle_device(mouse[0], False)                 # mouse: "No" = keep it, lights off
+
+    def ask_keyboard():
+        # the keyboard's switch, answered "Yes": hand it to its own app (the real Tk dialog is shown and captured)
+        app.after(1200, lambda: grab("devices-off-question"))
+        app.after(1700, lambda: app.tk.eval(".__tk__messagebox.yes invoke"))
+        app._toggle_device(key_of("Keyboard")[0], False)
 
     def left():
         app._close_device()
@@ -67,7 +75,7 @@ def main():
         finally:
             app.destroy()
 
-    steps = [(9000, setup), (2000, lambda: grab("devices")),
+    steps = [(9000, setup), (500, ask_keyboard), (2500, lambda: grab("devices")),
              (300, lambda: app._open_device(key_of("Keyboard")[0])), (1500, lambda: grab("device-who")),
              (300, left), (1500, lambda: grab("devices-left")), (300, finish)]
     t = 0

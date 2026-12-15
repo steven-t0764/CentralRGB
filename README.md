@@ -73,7 +73,10 @@ You can remove it separately from *Settings → Apps*.
   exists, a small notice offers **Update now** or **Later**. *Update now* downloads the right file (the installer for an
   installed copy, `Central RGB.exe` for the portable copy), checks it against the `SHA256SUMS.txt` published with the
   release and refuses it if it doesn't match, closes Central RGB the normal way (fans go back to BIOS control), installs
-  it silently and opens the new version. Pre-releases and test builds are never offered.
+  it silently and opens the new version. Pre-releases and test builds are never offered. **Check now** always answers
+  in the same corner: a newer version, "You're up to date" with the newest release's date, or why the check failed
+  with **Try again**. If an update doesn't install, the next start says which step failed (for example setup's own
+  reason) and offers the installer to run by hand.
 - **Fresh download:** the newest installer is always at
   [`releases/latest/download/CentralRGB-Setup.exe`](https://github.com/steven-t0764/CentralRGB/releases/latest/download/CentralRGB-Setup.exe).
   Running it over an existing install keeps your settings.
@@ -191,7 +194,7 @@ A background thread pushes frames to every selected device:
 
 **Loading LibreHardwareMonitor (`LHMBackend`)**
 
-1. Downloads the latest LibreHardwareMonitor release (the .NET Framework build) into `%LOCALAPPDATA%\CentralRGB\LHM` the first time.
+1. Downloads the latest LibreHardwareMonitor release (the .NET Framework build) into `%LOCALAPPDATA%\CentralRGB\LHM` the first time, and notes which release it is. A copy older than 0.9.6 (or one downloaded before Central RGB kept that note) is replaced at the next start, because older copies can't reach the motherboard's fan chip through current PawnIO drivers. If the update fails, the old copy is kept and it tries again a day later.
 2. Starts .NET with [pythonnet](https://github.com/pythonnet/pythonnet). It tries `netfx` first, then `coreclr`.
 3. Hooks `AppDomain.AssemblyResolve`, so LibreHardwareMonitor's dependency DLLs load from its own folder.
 4. Turns on the CPU, GPU, motherboard, controller, storage, network and PSU sensors. **RAM temperature sensors are off by default.** LibreHardwareMonitor reads them over the SMBus, the same bus OpenRGB uses for RGB RAM, and polling it makes RGB RAM flicker. You can turn them on in Settings if you don't have RGB RAM.
@@ -206,10 +209,11 @@ PUMP_FLOOR = 70       # anything named "pump" never goes below 70 %
 EMERGENCY_TEMP = 90   # CPU or GPU at 90 °C or more -> every fan to 100 %
 ```
 
-1. Each fan controller is paired with its RPM sensor, and with the **GPU temperature** (GPU fans) or the **CPU temperature** (everything else).
-2. The target speed comes from, in order of priority: the emergency override, then your manual slider, then the active profile's curve.
-3. Speeds **rise instantly** but **fall by at most 4 % a second**, so fans don't rev up and down.
-4. **Auto** hands every fan back to the BIOS. Closing the app does the same.
+1. Each fan controller is paired with its own header's RPM sensor (same header number in LibreHardwareMonitor, then the same name), and with the **GPU temperature** (GPU fans) or the **CPU temperature** (everything else). A fan whose speed can be read but not set is shown **read-only** and never driven.
+2. A **fan check** is written to the activity log whenever the fan list changes: the board, its fan chip, how many fan speeds and controllable headers were found, the LibreHardwareMonitor version, admin rights, PawnIO and other fan programs that are running. When the CPU and case fans are missing or read-only, the Fans page says why.
+3. The target speed comes from, in order of priority: the emergency override, then your manual slider, then the active profile's curve.
+4. Speeds **rise instantly** but **fall by at most 4 % a second**, so fans don't rev up and down.
+5. **Auto** hands every fan back to the BIOS. Closing the app does the same.
 
 | Profile | Fan curve (°C → speed) |
 |---|---|
@@ -245,7 +249,7 @@ EMERGENCY_TEMP = 90   # CPU or GPU at 90 °C or more -> every fan to 100 %
 |---|---|
 | Home | See your devices, current lighting, fan profile and CPU/GPU temperatures. Quick actions: Rainbow, all lights off, fan profile, game overlay on/off |
 | Lighting | Color wheel, hex code, 18 color swatches, 16 preset effects, 5 basic effects, brightness, speed, apply to all devices, save to hardware |
-| Devices | See every device and its LED count, switch a device's lights off or on, hand a device to its own app (e.g. a Logitech keyboard to G HUB) under **Customize > Who controls it**, rescan |
+| Devices | See every device and its LED count, switch a device's lights off or on, hand a device to its own app (e.g. a Logitech keyboard to G HUB) from its switch or under **Customize > Who controls it**, rescan |
 | Fans | Profiles, custom curve, live CPU and GPU temperatures, a manual slider per fan (tap **MANUAL ↺** to go back to the curve) |
 | Monitor → Overview | CPU / GPU / RAM gauges and graphs, network up/down, drive usage, uptime, power draw |
 | Monitor → Advanced | Search and filter every sensor, copy full system details to the clipboard |
