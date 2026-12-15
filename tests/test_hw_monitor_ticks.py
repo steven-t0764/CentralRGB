@@ -93,7 +93,7 @@ class TickCostTests(unittest.TestCase):
         self.tick(3)
         snap = self.mon.snapshot()
         self.assertEqual(set(snap), {"status", "msg", "sensors", "fans", "metrics", "hist",
-                                     "profile", "curve", "manual"})
+                                     "profile", "curve", "manual", "fan_report"})
         m = snap["metrics"]
         for key in ("cpu_load", "cores", "ram_used", "ram_total", "ram_pct", "cpu_clock", "net_down",
                     "net_up", "disks", "uptime", "procs"):
@@ -199,6 +199,16 @@ class LhmSlowHardware(unittest.TestCase):
         self.assertEqual(self.psu_fan.updates, 4)
         self.assertIn("/psu/0/control/0", self.b.controls)
         self.assertIn("/lpc/0/control/0", self.b.controls)
+
+    def test_fan_check_hardware_list_keeps_reused_hardware(self):
+        first = self.read()
+        self.clock[0] += 1.0
+        self.read()                                                  # drives and network come from the cache here
+        names = [h["name"] for h in self.b.hardware()]
+        self.assertEqual(names, ["CPU", "GPU", "Board", "SSD", "Ethernet", "PSU"])
+        board = next(h for h in self.b.hardware() if h["name"] == "Board")
+        self.assertEqual(board["subs"], [{"name": "Fan chip", "type": "SuperIO"}])
+        self.assertTrue(first)
 
 
 if __name__ == "__main__":

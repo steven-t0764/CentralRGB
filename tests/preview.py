@@ -58,6 +58,10 @@ def _demo_stats(hwm):
     hwm.HardwareMonitor._basic_metrics = demo
 
 
+BOARD = "control"           # what the motherboard's fan chip does in the fake sensors (--board)
+BOARD_NAME = CHIP_NAME = None   # a wrapper (preview_user_pc.py) can name the board and its fan chip
+
+
 def start_app(tmp: Path, effect: str | None = None, real_stats: bool = False, appearance: str | None = None,
               theme: str | None = None):
     """Build the real app on simulated hardware, with its settings in the temporary folder `tmp`.
@@ -87,7 +91,7 @@ def start_app(tmp: Path, effect: str | None = None, real_stats: bool = False, ap
         def __init__(self, *a, **k):
             raise RuntimeError("no splash in previews")
     app_mod.SplashProcess = _NoSplash
-    app_mod.App.TEST_BACKEND = FakeLHM()
+    app_mod.App.TEST_BACKEND = FakeLHM(board=BOARD, board_name=BOARD_NAME, chip_name=CHIP_NAME)
     if not real_stats:
         _demo_stats(app_mod.hwm)
     return app_mod, app_mod.App()
@@ -105,7 +109,12 @@ def main():
                     help="show this machine's real CPU/RAM/network/disk use instead of demo values")
     ap.add_argument("--appearance", choices=["dark", "light"], help="start in Dark or Light appearance")
     ap.add_argument("--theme", help="start with this theme key, e.g. gunmetal or cyber_cyan")
+    ap.add_argument("--board", choices=["control", "readonly", "nofans", "nochip"], default=None,
+                    help="the motherboard's CPU/case fans: controllable (default), read-only, chip with no fan "
+                         "speeds, or fan chip not found")
     args = ap.parse_args()
+    global BOARD
+    BOARD = args.board or BOARD
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
