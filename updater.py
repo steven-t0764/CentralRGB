@@ -45,6 +45,7 @@ PORTABLE_ASSET = "Central.RGB.exe"     # GitHub turns the space in "Central RGB.
 CHECKSUM_ASSETS = ("SHA256SUMS.txt", "SHA256SUMS")
 APP_ID = "{8C1F2E7A-5B3D-4C8E-9A61-2F7D3B9E4C10}_is1"   # Inno Setup uninstall key (AppId in central_rgb.iss)
 TIMEOUT = 15            # seconds, for every request
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 CHECK_EVERY = 24 * 3600  # automatic checks: at most once a day
 INSTALLER_ARGS = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/NORESTARTAPPLICATIONS",
                   "/RELAUNCH=1"]
@@ -53,6 +54,58 @@ INSTALLER_ARGS = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLI
 def install_log_path() -> Path:
     """Where the silent installer writes its log, so a failed update can say why."""
     return Path(tempfile.gettempdir()) / "CentralRGB-update" / "install.log"
+
+
+def helper_log_path() -> Path:
+    """Where the hidden update helper notes each step (app closed, setup's exit code), so a failed update can
+    say which step went wrong even when setup never wrote a log of its own."""
+    return Path(tempfile.gettempdir()) / "CentralRGB-update" / "helper.log"
+
+
+# Inno Setup's documented exit codes, in words the user can act on
+SETUP_EXIT_CODES = {
+    1: "setup couldn't start (it failed before installing anything)",
+    2: "setup was cancelled before it started installing",
+    3: "setup hit a fatal error while getting ready to install",
+    4: "setup hit a fatal error while installing; restart the PC and run the installer once by hand",
+    5: "setup was cancelled while installing",
+    6: "setup was stopped by another program before it finished",
+    7: "setup found files it couldn't replace (something still had Central RGB open)",
+    8: "setup needs Windows to restart before it can finish; restart the PC and run the installer again",
+}
+
+
+def setup_exit_reason(code) -> str:
+    """Plain words for setup's exit code ('' for success or an unknown value)."""
+    try:
+        code = int(code)
+    except (TypeError, ValueError):
+        return ""
+    if code == 0:
+        return ""
+    return SETUP_EXIT_CODES.get(code, f"setup finished with error code {code}")
+
+
+def helper_log_problem(text: str) -> str:
+    """What the helper's log says went wrong ('' when it shows a clean run, or has nothing to go on)."""
+    lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    for ln in reversed(lines):
+        low = ln.lower()
+        if low.startswith("error:"):
+            return ln.split(":", 1)[1].strip()[:300]
+        if low.startswith("setup exit code:"):
+            return setup_exit_reason(ln.split(":", 1)[1].strip())
+        if low == "swapped":
+            return ""
+        if low.startswith("swap failed"):
+            return "the new Central RGB.exe couldn't replace the old one (it was still open or the folder is read-only)"
+    if any(ln.lower().startswith("starting setup") for ln in lines):
+        return "setup started but didn't report back (it may have been closed or blocked)"
+    if any(ln.lower().startswith("app closed") for ln in lines):
+        return "the app closed but setup never started"
+    return "the update helper stopped before it could start setup"
 
 
 def install_log_problem(text: str) -> str:
@@ -81,6 +134,7 @@ class Release:
     page: str = RELEASES_PAGE
     assets: dict = field(default_factory=dict)    # asset name -> download URL
     notes: str = ""
+    published: str = ""                           # 'YYYY-MM-DD' when GitHub says, else ''
 
 
 @dataclass
@@ -163,7 +217,8 @@ def latest_release(opener=urllib.request.urlopen) -> Release | None:
             assets = {a.get("name"): a.get("browser_download_url") for a in r.get("assets") or []
                       if isinstance(a, dict) and a.get("name") and a.get("browser_download_url")}
             best = Release(tag=r["tag_name"], version=v, name=r.get("name") or r["tag_name"],
-                           page=r.get("html_url") or RELEASES_PAGE, assets=assets, notes=r.get("body") or "")
+                           page=r.get("html_url") or RELEASES_PAGE, assets=assets, notes=r.get("body") or "",
+                           published=str(r.get("published_at") or "")[:10])
     return best
 
 
@@ -348,27 +403,35 @@ def helper_script(kind: str, pid: int, new_file: Path, exe: str | None = None) -
     """PowerShell run by the hidden helper. It waits for `pid` (this app) to finish closing first."""
     exe = str(Path(exe or sys.executable).resolve())
     wait = f"Wait-Process -Id {int(pid)} -Timeout 120 -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 800"
+    hlog = _ps_quote(helper_log_path())
+    note = lambda text: f"Add-Content -LiteralPath {hlog} -Value {text} -ErrorAction SilentlyContinue"  # noqa: E731
     if kind == "installed":
         log = install_log_path()
         args = ",".join(_ps_quote(a) for a in INSTALLER_ARGS + [f'/LOG="{log}"'])
         # 1. make sure this copy really has closed (forced after the wait), 2. stop any other copy of Central RGB
         #    still running from the same exe (a stray one keeps the files locked, and setup then silently leaves
-        #    the old version in place), 3. run setup with a log, 4. tidy up
-        return (f"{wait}; Stop-Process -Id {int(pid)} -Force -ErrorAction SilentlyContinue; "
+        #    the old version in place), 3. run setup with a log, 4. note setup's exit code, 5. tidy up.
+        #    Each step goes in helper.log, so the next start can say which one failed.
+        return (f"{wait}; {note(_ps_quote('app closed'))}; "
+                f"Stop-Process -Id {int(pid)} -Force -ErrorAction SilentlyContinue; "
                 f"Get-Process | Where-Object {{ $_.Path -and $_.Path -ieq {_ps_quote(exe)} }} "
                 f"| Stop-Process -Force -ErrorAction SilentlyContinue; "
-                f"Start-Sleep -Milliseconds 500; "
-                f"Start-Process -FilePath {_ps_quote(new_file)} -ArgumentList {args} -Wait; "
+                f"Remove-Item -LiteralPath {_ps_quote(log)} -Force -ErrorAction SilentlyContinue; "
+                f"Start-Sleep -Milliseconds 500; {note(_ps_quote('starting setup'))}; "
+                f"try {{ $p = Start-Process -FilePath {_ps_quote(new_file)} -ArgumentList {args} -Wait -PassThru "
+                f"-ErrorAction Stop; {note(chr(40) + _ps_quote('setup exit code: ') + ' + $p.ExitCode)')} }} "
+                f"catch {{ {note(chr(40) + _ps_quote('error: setup could not be started: ') + ' + $_.Exception.Message)')} }}; "
                 f"Remove-Item -LiteralPath {_ps_quote(new_file)} -Force -ErrorAction SilentlyContinue")
     if kind == "portable":
         old = exe + ".old"
-        return (f"{wait}; $ok = $false; for ($i = 0; $i -lt 40 -and -not $ok; $i++) {{ try {{ "
+        return (f"{wait}; {note(_ps_quote('app closed'))}; $ok = $false; for ($i = 0; $i -lt 40 -and -not $ok; $i++) {{ try {{ "
                 f"if (Test-Path -LiteralPath {_ps_quote(old)}) {{ Remove-Item -LiteralPath {_ps_quote(old)} -Force }}; "
                 f"Move-Item -LiteralPath {_ps_quote(exe)} -Destination {_ps_quote(old)} -Force -ErrorAction Stop; "
                 f"Move-Item -LiteralPath {_ps_quote(new_file)} -Destination {_ps_quote(exe)} -Force -ErrorAction Stop; "
                 f"$ok = $true }} catch {{ if (-not (Test-Path -LiteralPath {_ps_quote(exe)}) -and "
                 f"(Test-Path -LiteralPath {_ps_quote(old)})) {{ Move-Item -LiteralPath {_ps_quote(old)} "
                 f"-Destination {_ps_quote(exe)} -Force }}; Start-Sleep -Milliseconds 500 }} }}; "
+                f"if ($ok) {{ {note(_ps_quote('swapped'))} }} else {{ {note(_ps_quote('swap failed'))} }}; "
                 f"$env:PYINSTALLER_RESET_ENVIRONMENT = '1'; Start-Process -FilePath {_ps_quote(exe)} -ArgumentList '--restarted'; "
                 f"if ($ok) {{ Start-Sleep -Seconds 10; Remove-Item -LiteralPath {_ps_quote(old)} -Force -ErrorAction SilentlyContinue }}")
     raise UpdateError("This copy can't update itself.")
@@ -387,12 +450,24 @@ def start_apply(kind: str, new_file: Path, exe: str | None = None, env: dict | N
     for k in list(env):                   # the portable exe's unpack folder must not leak to the new copy
         if k.startswith("_PYI_") or k.startswith("_MEIPASS"):
             env.pop(k, None)
-    try:
-        subprocess.Popen(helper_command(kind, os.getpid(), Path(new_file), exe), env=env,
-                         creationflags=0x08000000 | 0x00000008,   # CREATE_NO_WINDOW | DETACHED_PROCESS
-                         close_fds=True)
-    except Exception as e:
-        raise UpdateError(f"Couldn't start the update ({e}).") from None
+    try:                                  # a fresh log for this attempt (read on the next start)
+        helper_log_path().parent.mkdir(parents=True, exist_ok=True)
+        helper_log_path().write_text("helper started\n", encoding="utf-8")
+    except Exception:
+        pass
+    cmd = helper_command(kind, os.getpid(), Path(new_file), exe)
+    flags = 0x08000000 | 0x00000008        # CREATE_NO_WINDOW | DETACHED_PROCESS
+    # If this app runs inside a Windows job that is closed together with it, the helper would be stopped with
+    # the app and setup would never run. Leave such a job when Windows allows it; otherwise start the helper
+    # normally (helper.log then shows whether it got as far as setup).
+    last = None
+    for extra in (CREATE_BREAKAWAY_FROM_JOB, 0):
+        try:
+            subprocess.Popen(cmd, env=env, creationflags=flags | extra, close_fds=True)
+            return
+        except Exception as e:
+            last = e
+    raise UpdateError(f"Couldn't start the update ({last}).") from None
 
 
 # --------------------------------------------------------------------------- automatic checks

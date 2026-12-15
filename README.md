@@ -73,7 +73,10 @@ You can remove it separately from *Settings → Apps*.
   exists, a small notice offers **Update now** or **Later**. *Update now* downloads the right file (the installer for an
   installed copy, `Central RGB.exe` for the portable copy), checks it against the `SHA256SUMS.txt` published with the
   release and refuses it if it doesn't match, closes Central RGB the normal way (fans go back to BIOS control), installs
-  it silently and opens the new version. Pre-releases and test builds are never offered.
+  it silently and opens the new version. Pre-releases and test builds are never offered. **Check now** always answers
+  in the same corner: a newer version, "You're up to date" with the newest release's date, or why the check failed
+  with **Try again**. If an update doesn't install, the next start says which step failed (for example setup's own
+  reason) and offers the installer to run by hand.
 - **Fresh download:** the newest installer is always at
   [`releases/latest/download/CentralRGB-Setup.exe`](https://github.com/steven-t0764/CentralRGB/releases/latest/download/CentralRGB-Setup.exe).
   Running it over an existing install keeps your settings.
