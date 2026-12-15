@@ -264,11 +264,18 @@ def detectors_for_device(info: dict, known: list[str]) -> list[str]:
     name = str(info.get("name") or "").strip().lower()
     if not name:
         return []
-    exact = [k for k in known if k.lower() == name]
-    if exact:
-        return exact
-    starts = [k for k in known if k.lower().startswith(name)]
-    return starts if 1 <= len(starts) <= 4 else []
+    vendor = str(info.get("vendor") or "").strip().lower()
+    # OpenRGB may name a device without its maker ("G915 TKL") while the detector has it ("Logitech G915 TKL")
+    tries = [name] + ([f"{vendor} {name}"] if vendor and not name.startswith(vendor) else [])
+    for n in tries:
+        exact = [k for k in known if k.lower() == n]
+        if exact:
+            return exact
+    for n in tries:
+        starts = [k for k in known if k.lower().startswith(n)]
+        if 1 <= len(starts) <= 4:
+            return starts
+    return []
 
 
 def set_openrgb_detectors(names, enabled: bool, path: Path | None = None) -> bool:
