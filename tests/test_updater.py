@@ -433,7 +433,7 @@ class CheckNowAlwaysAnswers(unittest.TestCase):
             _up_to_date_text=cr.App._up_to_date_text)
         real_check = upd.check
         with mock.patch.object(upd, "check", lambda cur: real_check(cur, opener=opener)), \
-                mock.patch.object(cr.threading, "Thread", lambda target, daemon: types.SimpleNamespace(start=target)):
+                mock.patch.object(cr.threading, "Thread", lambda target, **kw: types.SimpleNamespace(start=target)):
             cr.App._check_updates(app, manual=manual)
         return calls, statuses
 
