@@ -541,7 +541,7 @@ class FpsCounter:
             return
         self._stop = stop = threading.Event()          # each run has its own stop flag
         self.status, self.kind, self.message = "starting", "", "Starting the FPS counter…"
-        self._thread = threading.Thread(target=self._run, args=(stop,), daemon=True)
+        self._thread = threading.Thread(target=self._run, args=(stop,), daemon=True, name="presentmon-read")
         self._thread.start()
 
     def stop(self):
@@ -552,7 +552,7 @@ class FpsCounter:
         after can't be cancelled by this stop finishing late."""
         ev = self._stop
         ev.set()
-        threading.Thread(target=self._shutdown, args=(ev,), daemon=True).start()
+        threading.Thread(target=self._shutdown, args=(ev,), daemon=True, name="presentmon-stop").start()
 
     def _shutdown(self, ev):
         ev.set()
@@ -632,7 +632,7 @@ class FpsCounter:
             self._proc_ev = stop
             p = self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                              errors="replace", bufsize=1, creationflags=eng.NO_WINDOW)
-        threading.Thread(target=self._drain, args=(p.stderr,), daemon=True).start()
+        threading.Thread(target=self._drain, args=(p.stderr,), daemon=True, name="presentmon-stderr").start()
         if not stop.is_set():
             self.status, self.kind, self.message = "running", "", "FPS counter running"
             self.log("FPS counter started (PresentMon).")
