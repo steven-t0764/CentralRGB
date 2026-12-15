@@ -200,6 +200,16 @@ class LhmSlowHardware(unittest.TestCase):
         self.assertIn("/psu/0/control/0", self.b.controls)
         self.assertIn("/lpc/0/control/0", self.b.controls)
 
+    def test_fan_check_hardware_list_keeps_reused_hardware(self):
+        first = self.read()
+        self.clock[0] += 1.0
+        self.read()                                                  # drives and network come from the cache here
+        names = [h["name"] for h in self.b.hardware()]
+        self.assertEqual(names, ["CPU", "GPU", "Board", "SSD", "Ethernet", "PSU"])
+        board = next(h for h in self.b.hardware() if h["name"] == "Board")
+        self.assertEqual(board["subs"], [{"name": "Fan chip", "type": "SuperIO"}])
+        self.assertTrue(first)
+
 
     def test_hardware_list_keeps_cached_hardware(self):
         """The fan check's hardware list stays the same between slow refreshes, cached drives included."""

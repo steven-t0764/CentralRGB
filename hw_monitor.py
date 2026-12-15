@@ -403,14 +403,13 @@ class LHMBackend:
                 hit = self._slow_cache.get(key)
                 if hit is not None and now - hit[0] < SLOW_HW_INTERVAL:
                     out.extend(dict(x) for x in hit[1])         # copies: callers may change what they get
-                    hw_list.append({**hit[2], "subs": [dict(x) for x in hit[2]["subs"]]})  # the fan check still sees it
+                    hw_list.append(hit[2])                      # still listed for the fan check
                     continue
                 start = len(out)
                 walk(hw)
                 mine = out[start:]
                 if not any(x["type"] == "Control" for x in mine):     # fan controls are never left stale
-                    self._slow_cache[key] = (now, [dict(x) for x in mine],
-                                             {**hw_list[-1], "subs": [dict(x) for x in hw_list[-1]["subs"]]})
+                    self._slow_cache[key] = (now, [dict(x) for x in mine], hw_list[-1])
                 continue
             walk(hw)
         self.hw_list = hw_list
