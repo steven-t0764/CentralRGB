@@ -22,6 +22,7 @@ import sys
 import time
 
 FRAME_MS = 16              # ~60 fps
+COUNT_FRAME_MS = 33        # readings counting to a new value: ~30 fps is plenty for changing digits
 SNAPPY = dict(stiffness=520.0, damping=34.0)     # settles in about a third of a second, ~3 % overshoot
 GENTLE = dict(stiffness=140.0, damping=24.0)     # numbers and readings: no overshoot, about half a second
 POP = dict(stiffness=700.0, damping=22.0)        # small things appearing: a visible bounce
@@ -96,8 +97,8 @@ class Animator:
 
     enabled = None         # cached animations_on(); tests and the app can set it
 
-    def __init__(self, widget, on_frame, value=0.0, **spring):
-        self.widget, self.on_frame = widget, on_frame
+    def __init__(self, widget, on_frame, value=0.0, frame_ms=FRAME_MS, **spring):
+        self.widget, self.on_frame, self.frame_ms = widget, on_frame, frame_ms
         self.spring = Spring(value, **spring)
         self._job, self._last = None, 0.0
 
@@ -132,7 +133,7 @@ class Animator:
 
     def _schedule(self):
         try:
-            self._job = self.widget.after(FRAME_MS, self._tick)
+            self._job = self.widget.after(self.frame_ms, self._tick)
         except Exception:                               # widget gone
             self._job = None
 

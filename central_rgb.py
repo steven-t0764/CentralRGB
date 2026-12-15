@@ -416,6 +416,12 @@ class Slider(ctk.CTkSlider):
                     except Exception:
                         pass
 
+    def set(self, output_value, from_variable_callback=False):
+        """CTkSlider.set redraws the whole slider every time; the fan cards set theirs every second."""
+        if output_value == getattr(self, "_output_value", None) and not from_variable_callback:
+            return
+        super().set(output_value, from_variable_callback)
+
 
 # ---------------------------------------------------------------- smooth (anti-aliased) drawing
 # Tk's canvas draws curves and thick lines with no anti-aliasing on Windows, so they look jagged.
@@ -1063,23 +1069,40 @@ def fmt(v, unit="", nd=0, none="—"):
     return none if v is None else f"{v:.{nd}f}{unit}"
 
 
+def setw(widget, **kw):
+    """widget.configure(**kw), but only with the options whose value changed. CustomTkinter redraws a widget on
+    every configure(), even with the same values, and the once-a-second page refreshes set dozens of them."""
+    changed = {}
+    for k, v in kw.items():
+        try:
+            if widget.cget(k) == v:
+                continue
+        except Exception:
+            pass
+        changed[k] = v
+    if changed:
+        widget.configure(**changed)
+    return bool(changed)
+
+
 def count_to(label, value, fmt_fn, **kw):
     """Show a reading on a label, counting smoothly from the last shown value to the new one (no overshoot, about
     half a second) instead of jumping. None shows as fmt_fn(None) at once. kw (colours etc.) apply straight away."""
     anim = getattr(label, "_count", None)
     if kw:
-        label.configure(**kw)
+        setw(label, **kw)
     if value is None:
         if anim is not None:
             anim.stop()
             label._count = None
-        label.configure(text=fmt_fn(None))
+        setw(label, text=fmt_fn(None))
         return
     if anim is None:                                  # first reading: show it as it is
         def show(v, lbl=label, f=fmt_fn):
-            lbl.configure(text=lbl._count_fmt(v))
+            setw(lbl, text=lbl._count_fmt(v))
         label._count_fmt = fmt_fn
-        label._count = anim = springs.Animator(label, show, value=value, **springs.GENTLE)
+        label._count = anim = springs.Animator(label, show, value=value, frame_ms=springs.COUNT_FRAME_MS,
+                                                     **springs.GENTLE)
         anim.to(value, animate=False)
         return
     label._count_fmt = fmt_fn
@@ -1262,11 +1285,14 @@ class Sparkline(tk.Canvas):
             fill, grad = Sparkline._fill_cache[fkey]
             x0 = w - step * (len(vals) - 1)
             pts = [((x0 + i * step) * k, (h - 3 - (h - 10) * min(v, top) / top) * k) for i, v in enumerate(vals)]
-            m = Image.new("L", (W, H), 0)
-            ImageDraw.Draw(m).polygon([(pts[0][0], H)] + pts + [(pts[-1][0], H)], fill=255)
-            img.paste(fill, (0, 0), ImageChops.multiply(m, grad))
+            y0 = max(0, min(H - 1, int(min(y for _, y in pts))))   # the fill only covers what is under the line
+            m = Image.new("L", (W, H - y0), 0)
+            ImageDraw.Draw(m).polygon([(pts[0][0], H - y0)] + [(x, y - y0) for x, y in pts]
+                                      + [(pts[-1][0], H - y0)], fill=255)
+            box = (0, y0, W, H)
+            img.paste(fill.getpixel((0, 0)), box, ImageChops.multiply(m, grad.crop(box)))
             d.line(pts, fill=rgb, width=2 * k, joint="curve")
-        out = img.resize((w, h), Image.BILINEAR)
+        out = img.reduce(k)                                   # 2x supersample down: ~6x cheaper than resize()
         if self._img is None or (self._img.width(), self._img.height()) != (w, h):
             self._img = ImageTk.PhotoImage(out)
             self.itemconfigure(self.img_item, image=self._img)
@@ -1973,20 +1999,20 @@ class FanCard(SmoothFrame):
         target = f.get("target")
         shown = target if target is not None else f.get("pct")
         if self.readonly:
-            self.pct.configure(text="")
-            self.badge.configure(text="Read-only", text_color=P["MUTED"], border_color=P["CARD2"])
+            setw(self.pct, text="")
+            setw(self.badge, text="Read-only", text_color=P["MUTED"], border_color=P["CARD2"])
         elif time.time() - self.touched > 1.5:
-            self.pct.configure(text=fmt(shown, "%"))
+            setw(self.pct, text=fmt(shown, "%"))
             if shown is not None:
                 self.slider.set(shown)
         if self.slider is not None:
-            self.slider.configure(progress_color=accent)
+            setw(self.slider, progress_color=accent)
         if self.readonly:
             pass
         elif f.get("manual") is not None:
-            self.badge.configure(text="Manual  ↺", text_color=P["TEXT"], border_color=P["BTN_LINE"])
+            setw(self.badge, text="Manual  ↺", text_color=P["TEXT"], border_color=P["BTN_LINE"])
         else:
-            self.badge.configure(text="BIOS" if auto else "Curve", text_color=P["MUTED"], border_color=P["CARD2"])
+            setw(self.badge, text="BIOS" if auto else "Curve", text_color=P["MUTED"], border_color=P["CARD2"])
         speed = (rpm or 0) / 2500
         self.angle = (self.angle + 40 * speed) % 360
         col = P["MUTED"] if rpm else P["FAINT"]
@@ -2125,7 +2151,7 @@ def claim_single_instance(app_q, wait=0.0, version=APP_VERSION) -> bool:
                     app_q.put(("tray", "show"))
             except OSError:
                 return
-    threading.Thread(target=serve, daemon=True).start()
+    threading.Thread(target=serve, daemon=True, name="single-instance").start()
     return True
 
 
@@ -2198,7 +2224,7 @@ def run_splash():
             pass
         root.after(0, lambda: setattr(sp, "ready", True))
     if sys.stdin is not None:
-        threading.Thread(target=wait_for_app, daemon=True).start()
+        threading.Thread(target=wait_for_app, daemon=True, name="splash-wait").start()
     else:
         sp.ready = True
     root.after(30000, lambda: setattr(sp, "ready", True))   # never hang around
@@ -2206,14 +2232,35 @@ def run_splash():
     root.mainloop()
 
 
+CTK_APPEARANCE_MS = 1000  # CustomTkinter's light/dark check (its default: every 30 ms)
+CTK_SCALING_MS = 500      # CustomTkinter's screen-scaling check (its default: every 100 ms)
+STALL_MS = 50             # the stall watchdog's tick while the window is showing (a pause is logged at 150 ms)
+STALL_HIDDEN_MS = 250     # ... and while it's in the tray or minimized
 LOG_LINES = 500           # the Activity box keeps this many lines (activity.log keeps everything)
 QUEUE_BATCH = 200         # queue items handled per _poll_queue tick, so a burst can't hold up the window
 LOG_PREFIX = {"ok": "✓ ", "warn": "! ", "bad": "✕ ", "info": "  "}
 OVERLAY_FAST_MS = 250     # overlay on, or its page open: follow the game this often
 OVERLAY_IDLE_MS = 1000    # overlay off and its page not showing: only check whether that changed
-ANIM_MS = 16              # the live previews' frame time (~60 fps, so fast effects glide on high-refresh screens)
-TILE_EVERY = 5            # effect tiles redraw every 5th frame (~12 fps), not all of them on the same frame
-CARD_EVERY = 2            # device cards on the Devices page: every 2nd frame (~30 fps)
+ANIM_MS = 33              # the live previews' frame time (~30 fps, the rate the lights themselves update at;
+                          # each frame is motion-blurred over its 33 ms, so effects still glide. 60 fps doubled
+                          # the app's CPU use while the window was open, for no difference on the real lights)
+TILE_EVERY = 3            # effect tiles redraw every 3rd frame (~10 fps), not all of them on the same frame
+CARD_EVERY = 1            # device cards on the Devices page: every frame (~30 fps, as before)
+
+
+def quiet_ctk_trackers():
+    """CustomTkinter keeps two timers running for as long as the app is open, even in the tray: one checks
+    Windows' light/dark setting 33 times a second (the app sets Dark or Light itself, so there is nothing to
+    follow), the other checks every window's screen scaling 10 times a second. Slow both down: a window
+    dragged to a screen with other scaling still adjusts within half a second."""
+    try:
+        ctk.AppearanceModeTracker.update_loop_interval = CTK_APPEARANCE_MS
+    except Exception:
+        pass
+    try:
+        ctk.ScalingTracker.update_loop_interval = CTK_SCALING_MS
+    except Exception:
+        pass
 
 
 class App(ctk.CTk):
@@ -2231,6 +2278,7 @@ class App(ctk.CTk):
         eng.CUSTOM_PRESETS.update(self.settings.data.get("custom_presets", {}))
         P.update(SOLID)
         ctk.set_appearance_mode(APPEARANCE)
+        quiet_ctk_trackers()
         self.splash_proc = None
         if not background and selftest is None and self.settings.data.get("animations", True) and not eng.is_onefile():
             try:
@@ -2297,7 +2345,7 @@ class App(ctk.CTk):
         self._hidden_flag = True
         self._stall_samples = []
         self.after(16, self._stall_tick)
-        threading.Thread(target=self._watchdog, daemon=True).start()
+        threading.Thread(target=self._watchdog, daemon=True, name="stall-watchdog").start()
         for _ in self._steps:                   # window is hidden, so build everything in one go
             pass
         self._finish_startup()
@@ -2312,7 +2360,7 @@ class App(ctk.CTk):
                 self.log(f"System tray icon unavailable: {e}", "warn")
         self._sync_ui_from_state()
         self.show_page("Home", animate=False)
-        threading.Thread(target=self._check_autostart, daemon=True).start()
+        threading.Thread(target=self._check_autostart, daemon=True, name="autostart-check").start()
         self.after(100, self._poll_queue)
         self.after(40, self._animate)
         self.after(500, self._refresh_hw)
@@ -2348,7 +2396,7 @@ class App(ctk.CTk):
         prints these; normal runs write them to activity.log, so slowdowns on real hardware can be traced."""
         sampled = None
         while len(self._stall_samples) < 40:
-            time.sleep(0.05)
+            time.sleep(STALL_HIDDEN_MS / 1000 if self._hidden_flag else STALL_MS / 1000)   # hidden: nothing to watch
             last = self._last_tick
             if time.perf_counter() - last > 0.15 and sampled != last and not self._hidden_flag:
                 sampled = last
@@ -2375,7 +2423,9 @@ class App(ctk.CTk):
         if self.selftest is not None:
             self._gaps.append((now - self._t_start, now - self._last_tick))
         self._last_tick = now
-        self.after(16 if self.selftest is not None else 50, self._stall_tick)
+        # in the tray or minimized nothing is drawn, so there's no pause to catch: tick 4 times a second, not 20
+        self.after(16 if self.selftest is not None else STALL_HIDDEN_MS if self._hidden_flag else STALL_MS,
+                   self._stall_tick)
 
     def _run_selftest(self):
         """Open every page, draw the overlay preview, run the system check, then report and exit."""
@@ -2976,20 +3026,20 @@ class App(ctk.CTk):
     def _refresh_home(self, s):
         m, fans = s.get("metrics", {}), s.get("fans", {})
         rows = self.device_rows
-        self.home_status.configure(text=(f"{plural(len(rows), 'RGB device')} · {plural(sum(r[3] for r in rows), 'LED')} · {plural(len(fans), 'fan')}"
+        setw(self.home_status, text=(f"{plural(len(rows), 'RGB device')} · {plural(sum(r[3] for r in rows), 'LED')} · {plural(len(fans), 'fan')}"
                                          if self.connected else "Connecting to your RGB hardware…"))
         big, sub = self.home_tiles["Lighting"]
-        big.configure(text=self.effect)
-        sub.configure(text=f"{hexcol(self.color).upper()} · {int(self.bright.get())}% brightness")
+        setw(big, text=self.effect)
+        setw(sub, text=f"{hexcol(self.color).upper()} · {int(self.bright.get())}% brightness")
         big, sub = self.home_tiles["Fans"]
-        big.configure(text=s.get("profile", "Auto"))
+        setw(big, text=s.get("profile", "Auto"))
         rpms = [f["rpm"] for f in fans.values() if f.get("rpm")]
-        sub.configure(text=f"{len(fans)} fans · avg {sum(rpms) / len(rpms):,.0f} RPM" if rpms else "No controllable fans yet")
+        setw(sub, text=f"{len(fans)} fans · avg {sum(rpms) / len(rpms):,.0f} RPM" if rpms else "No controllable fans yet")
         for title, tk_, lk in (("Processor", "cpu_temp", "cpu_load"), ("Graphics", "gpu_temp", "gpu_load")):
             big, sub = self.home_tiles[title]
             count_to(big, m.get(tk_), lambda v: fmt(v, "°C"),
                      text_color=temp_color(m.get(tk_)) if m.get(tk_) else P["TEXT"])
-            sub.configure(text=f"{fmt(m.get(lk), '%')} load")
+            setw(sub, text=f"{fmt(m.get(lk), '%')} load")
         if self.home_fan_seg.get() != s.get("profile") and s.get("profile") in hwm.PROFILES[:5]:
             self.home_fan_seg.set(s["profile"])
 
@@ -3724,12 +3774,12 @@ class App(ctk.CTk):
         prof = s["profile"]
         curve = s["curve"] if prof == "Custom" else hwm.PRESETS.get(prof, s["curve"])
         self.curve.set(curve, editable=prof not in ("Auto",), temp=m.get("cpu_temp"), accent=self.accent)
-        self.curve_hint.configure(text={"Auto": "BIOS is in control - drag a point to take over",
+        setw(self.curve_hint, text={"Auto": "BIOS is in control - drag a point to take over",
                                         "Custom": "Drag the points to shape your curve"}.get(prof, "Drag a point to customise"))
         if m.get("fan_emergency"):
-            self.fan_note.configure(text=f"⚠ Above {hwm.EMERGENCY_TEMP}°C - all fans forced to 100%.", text_color=BAD)
+            setw(self.fan_note, text=f"⚠ Above {hwm.EMERGENCY_TEMP}°C - all fans forced to 100%.", text_color=BAD)
         else:
-            self.fan_note.configure(text=f"Fans never go below {hwm.FAN_FLOOR}%, and jump to 100% if the CPU or GPU "
+            setw(self.fan_note, text=f"Fans never go below {hwm.FAN_FLOOR}%, and jump to 100% if the CPU or GPU "
                                          f"reaches {hwm.EMERGENCY_TEMP}°C. Closing the app hands control back to the BIOS.",
                                     text_color=P["MUTED"])
         fans = s["fans"]
@@ -3745,7 +3795,7 @@ class App(ctk.CTk):
                        "or fans are set to a fixed mode in the BIOS.")
             else:
                 msg = ("Fan control needs the PawnIO driver and administrator rights.\n" + s["msg"])
-            self.fan_empty_lbl.configure(text=msg)
+            setw(self.fan_empty_lbl, text=msg)
             self.fan_empty.grid()
             return
         self.fan_empty.grid_remove()
@@ -4102,41 +4152,41 @@ class App(ctk.CTk):
         g = self.g_cpu
         g["ring"].set(m.get("cpu_load"), fmt(m.get("cpu_load"), "%"), "load", (TEAL, CYAN))
         (l1, v1), (l2, v2), (l3, v3) = g["rows"]["a"], g["rows"]["b"], g["rows"]["c"]
-        l1.configure(text="Temperature"); v1.configure(text=fmt(m.get("cpu_temp"), "°C"), text_color=temp_color(m.get("cpu_temp")))
-        l2.configure(text="Clock"); v2.configure(text=fmt((m.get("cpu_clock") or 0) / 1000 if m.get("cpu_clock") else None, " GHz", 2))
-        l3.configure(text="Power"); v3.configure(text=fmt(m.get("cpu_power"), " W"))
+        setw(l1, text="Temperature"); setw(v1, text=fmt(m.get("cpu_temp"), "°C"), text_color=temp_color(m.get("cpu_temp")))
+        setw(l2, text="Clock"); setw(v2, text=fmt((m.get("cpu_clock") or 0) / 1000 if m.get("cpu_clock") else None, " GHz", 2))
+        setw(l3, text="Power"); setw(v3, text=fmt(m.get("cpu_power"), " W"))
         g["spark"].set(hist.get("cpu_load", []), 100, TEAL)
-        g["big"].configure(text=fmt(m.get("cpu_load"), "%"))
+        setw(g["big"], text=fmt(m.get("cpu_load"), "%"))
         self.load_chart.set_multi([(hist.get("gpu_load", []) or [0, 0], PURPLE), (hist.get("cpu_load", []), CYAN)], 100)
         # GPU
         g = self.g_gpu
-        g["name"].configure(text=(m.get("gpu_name") or "")[:26])
+        setw(g["name"], text=(m.get("gpu_name") or "")[:26])
         g["ring"].set(m.get("gpu_load"), fmt(m.get("gpu_load"), "%"), "load", (CYAN, BLUE))
         (l1, v1), (l2, v2), (l3, v3) = g["rows"]["a"], g["rows"]["b"], g["rows"]["c"]
-        l1.configure(text="Temperature"); v1.configure(text=fmt(m.get("gpu_temp"), "°C"), text_color=temp_color(m.get("gpu_temp")))
-        l2.configure(text="Clock"); v2.configure(text=fmt(m.get("gpu_clock"), " MHz"))
+        setw(l1, text="Temperature"); setw(v1, text=fmt(m.get("gpu_temp"), "°C"), text_color=temp_color(m.get("gpu_temp")))
+        setw(l2, text="Clock"); setw(v2, text=fmt(m.get("gpu_clock"), " MHz"))
         vu, vt = m.get("vram_used"), m.get("vram_total")
-        l3.configure(text="VRAM"); v3.configure(text=f"{vu/1024:.1f} / {vt/1024:.0f} GB" if vu and vt else fmt(vu, " MB"))
+        setw(l3, text="VRAM"); setw(v3, text=f"{vu/1024:.1f} / {vt/1024:.0f} GB" if vu and vt else fmt(vu, " MB"))
         g["spark"].set(hist.get("gpu_load", []) or [0, 0], 100, CYAN)
-        g["big"].configure(text=fmt(m.get("gpu_load"), "%"))
+        setw(g["big"], text=fmt(m.get("gpu_load"), "%"))
         # RAM
         g = self.g_ram
         g["ring"].set(m.get("ram_pct"), fmt(m.get("ram_pct"), "%"), "used", ("#60a5fa", BLUE))
         (l1, v1), (l2, v2), (l3, v3) = g["rows"]["a"], g["rows"]["b"], g["rows"]["c"]
-        l1.configure(text="Used"); v1.configure(text=fmt(m.get("ram_used"), " GB", 1))
-        l2.configure(text="Total"); v2.configure(text=fmt(m.get("ram_total"), " GB", 1))
-        l3.configure(text="Free"); v3.configure(text=fmt((m.get("ram_total") or 0) - (m.get("ram_used") or 0), " GB", 1) if m.get("ram_total") else "—")
+        setw(l1, text="Used"); setw(v1, text=fmt(m.get("ram_used"), " GB", 1))
+        setw(l2, text="Total"); setw(v2, text=fmt(m.get("ram_total"), " GB", 1))
+        setw(l3, text="Free"); setw(v3, text=fmt((m.get("ram_total") or 0) - (m.get("ram_used") or 0), " GB", 1) if m.get("ram_total") else "—")
         g["spark"].set(hist.get("ram_pct", []), 100, BLUE)
-        g["big"].configure(text=fmt(m.get("ram_pct"), "%"))
+        setw(g["big"], text=fmt(m.get("ram_pct"), "%"))
         # network
         def rate(v):
             return "—" if v is None else (f"{v:.1f} Mb/s" if v < 1000 else f"{v/1000:.2f} Gb/s")
-        self.net_down.configure(text=rate(m.get("net_down")) + " ↓")
-        self.net_up.configure(text=rate(m.get("net_up")) + " ↑")
+        setw(self.net_down, text=rate(m.get("net_down")) + " ↓")
+        setw(self.net_up, text=rate(m.get("net_up")) + " ↑")
         self.net_spark.set_multi([(hist.get("net_down", []), CYAN), (hist.get("net_up", []), PURPLE)])
         # disks
-        self.disk_r.configure(text=f"R {fmt(m.get('disk_read'), ' MB/s', 1)}")
-        self.disk_w.configure(text=f"W {fmt(m.get('disk_write'), ' MB/s', 1)}")
+        setw(self.disk_r, text=f"R {fmt(m.get('disk_read'), ' MB/s', 1)}")
+        setw(self.disk_w, text=f"W {fmt(m.get('disk_write'), ' MB/s', 1)}")
         self.disk_chart.set_multi([(hist.get("disk_read", []), CYAN), (hist.get("disk_write", []), PURPLE)])
         for mount, used, total, pct in m.get("disks", []):
             if mount not in self.disk_rows:
@@ -4151,16 +4201,16 @@ class App(ctk.CTk):
                 bar.pack(fill="x", pady=(4, 0))
                 self.disk_rows[mount] = (v, bar)
             v, bar = self.disk_rows[mount]
-            v.configure(text=f"{used:,.0f} / {total:,.0f} GB")
+            setw(v, text=f"{used:,.0f} / {total:,.0f} GB")
             bar.set(pct / 100, *((BAD, BAD) if pct > 90 else (P["MUTED"], P["MUTED"])))
         # system
         up = int(m.get("uptime") or 0)
-        self.sys_rows["uptime"].configure(text=f"{up // 86400}d {up % 86400 // 3600}h {up % 3600 // 60}m")
-        self.sys_rows["procs"].configure(text=str(m.get("procs", "—")))
-        self.sys_rows["cpu_power"].configure(text=fmt(m.get("cpu_power"), " W"))
-        self.sys_rows["gpu_power"].configure(text=fmt(m.get("gpu_power"), " W"))
+        setw(self.sys_rows["uptime"], text=f"{up // 86400}d {up % 86400 // 3600}h {up % 3600 // 60}m")
+        setw(self.sys_rows["procs"], text=str(m.get("procs", "—")))
+        setw(self.sys_rows["cpu_power"], text=fmt(m.get("cpu_power"), " W"))
+        setw(self.sys_rows["gpu_power"], text=fmt(m.get("gpu_power"), " W"))
         fans = s["fans"]
-        self.sys_rows["fans"].configure(text=f"{len(fans)} · {s['profile']}" if fans else "—")
+        setw(self.sys_rows["fans"], text=f"{len(fans)} · {s['profile']}" if fans else "—")
 
     def _refresh_hw(self):
         try:
@@ -4168,7 +4218,7 @@ class App(ctk.CTk):
             self.snap = s
             dot, oval, sub = self.status_rows["hw"]
             dot.itemconfigure(oval, fill={"ok": OK, "basic": WARN}.get(s["status"], WARN))
-            sub.configure(text={"ok": f"{plural(len(s['sensors']), 'sensor')} · {plural(len(s['fans']), 'fan')}",
+            setw(sub, text={"ok": f"{plural(len(s['sensors']), 'sensor')} · {plural(len(s['fans']), 'fan')}",
                                 "basic": "Basic stats only", "starting": "Loading…"}.get(s["status"], ""))
             if self._hidden():
                 pass                              # in the tray: keep the data, skip drawing
@@ -4953,7 +5003,7 @@ class App(ctk.CTk):
             except Exception as e:
                 self.log(f"Error: {e}", "bad")
                 traceback.print_exc()
-        threading.Thread(target=wrapper, daemon=True).start()
+        threading.Thread(target=wrapper, daemon=True, name=f"bg-{getattr(fn, '__name__', 'task')}").start()
 
     def log(self, msg, level=""):
         self.q.put(("log", msg, level))
@@ -5756,7 +5806,7 @@ class App(ctk.CTk):
             else:
                 self.q.put(("call", lambda: (self._set_update_status("Up to date"),
                                              self._show_check_result(*self._up_to_date_text(res)) if manual else None)))
-        threading.Thread(target=work, daemon=True).start()
+        threading.Thread(target=work, daemon=True, name="updater").start()
 
     @staticmethod
     def _up_to_date_text(res):
@@ -5865,7 +5915,7 @@ class App(ctk.CTk):
                 self.q.put(("call", lambda: self._update_failed(msg)))
             finally:
                 self._update_busy = False
-        threading.Thread(target=work, daemon=True).start()
+        threading.Thread(target=work, daemon=True, name="updater").start()
 
     def _verify_last_update(self):
         """After 'Update now' the app reopens on its own. If it's still the old version, the install didn't happen:
@@ -6050,7 +6100,8 @@ def main():
     app = App(background="--background" in sys.argv)
     while not q.empty():                         # a "show" that arrived while starting
         app.q.put(q.get())
-    _forward = threading.Thread(target=lambda: [app.q.put(q.get()) for _ in iter(int, 1)], daemon=True)
+    _forward = threading.Thread(target=lambda: [app.q.put(q.get()) for _ in iter(int, 1)], daemon=True,
+                                name="queue-forward")
     _forward.start()
     app.mainloop()
 
