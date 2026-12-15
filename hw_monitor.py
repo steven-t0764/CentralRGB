@@ -45,6 +45,10 @@ LHM_FALLBACK = ("https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/re
 FAN_FLOOR = 20          # never drive a fan below this % (unless the hardware's own minimum is higher)
 PUMP_FLOOR = 70         # liquid-cooler pumps need to keep flowing
 EMERGENCY_TEMP = 90     # °C - any CPU/GPU at or above this forces every fan to 100 %
+# LibreHardwareMonitor hardware that nothing fan-related reads: refreshed every SLOW_HW_INTERVAL seconds instead
+# of every second. CPU, GPU, motherboard (SuperIO fan chips), coolers and fan controllers stay every second.
+SLOW_HW = {"Storage", "Network", "Psu", "Memory", "Battery"}
+SLOW_HW_INTERVAL = 5.0
 PRESETS = {             # temperature (°C) -> fan %
     "Silent":      [(40, 25), (60, 35), (75, 60), (85, 100)],
     "Balanced":    [(40, 35), (60, 50), (75, 75), (85, 100)],
@@ -216,6 +220,7 @@ class LHMBackend:
         self.controls = {}   # sensor id -> IControl
         self.version = None  # which LibreHardwareMonitor release is loaded, e.g. "v0.9.6"
         self.hw_list: list[dict] = []   # [{name, type, subs: [{name, type}]}], also chips that report no sensors
+        self._slow_cache: dict = {}    # hardware id -> (time read, its sensors, its hw_list entry) for SLOW_HW
 
     # ---------- install / load
     @staticmethod
@@ -360,9 +365,15 @@ class LHMBackend:
 
     # ---------- reading
     def read(self) -> list[dict]:
+        """Every sensor. Hardware the fans depend on (CPU, GPU, motherboard / fan chips, coolers) is read fresh
+        every time; SLOW_HW (drives, network, PSU, RAM) only every SLOW_HW_INTERVAL seconds, reusing its last
+        readings in between. Reading those is most of LibreHardwareMonitor's own CPU use (each drive is asked
+        for its SMART data, RAM temperature chips sit on the SMBus) and they don't change second to second.
+        Anything with a fan control in it is always read fresh, whatever its type."""
         out = []
         self.controls.clear()
         hw_list = []
+        now = time.monotonic()
 
         def walk(hw, parent_name=None):
             hw.Update()
@@ -387,6 +398,19 @@ class LHMBackend:
                 walk(sub, parent_name or hw_name)
 
         for hw in self.computer.Hardware:
+            key = str(hw.Identifier)
+            if str(hw.HardwareType) in SLOW_HW:
+                hit = self._slow_cache.get(key)
+                if hit is not None and now - hit[0] < SLOW_HW_INTERVAL:
+                    out.extend(dict(x) for x in hit[1])         # copies: callers may change what they get
+                    hw_list.append(hit[2])                      # still listed for the fan check
+                    continue
+                start = len(out)
+                walk(hw)
+                mine = out[start:]
+                if not any(x["type"] == "Control" for x in mine):     # fan controls are never left stale
+                    self._slow_cache[key] = (now, [dict(x) for x in mine], hw_list[-1])
+                continue
             walk(hw)
         self.hw_list = hw_list
         return out
@@ -574,7 +598,7 @@ class HardwareMonitor(threading.Thread):
     SLOW_INTERVAL = 5.0     # process count, CPU clock and disk usage change slowly
 
     def __init__(self, log, settings, backend=None):
-        super().__init__(daemon=True)
+        super().__init__(daemon=True, name="sensors")
         self.log = log
         self.settings = settings
         self.backend = backend

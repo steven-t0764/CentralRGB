@@ -1643,22 +1643,50 @@ def compute_colors(effect: str, color, brightness: int, speed: int, n: int, t: f
     effect = RENAMED.get(effect, effect)
     if (blur > 0 or aa) and is_animated(effect):
         sub = SMOOTH_AA if aa and 1 < n <= SMOOTH_AA_MAX_LEDS and not _per_led(effect) else 1
+        copies = 1
+        if n > 1 and _uniform(effect):
+            # every LED shows the same colour (Breathing, Color Cycle...): work out the first, copy it to the rest
+            n, copies = 1, n
         times = [t - blur * (0.5 - (k + 0.5) / SMOOTH_SAMPLES) for k in range(SMOOTH_SAMPLES)] if blur > 0 else [t]
         # averaged in linear light (like light really adds up), so a bright spark half across an LED still
-        # looks bright instead of turning muddy
+        # looks bright instead of turning muddy. Sums are added in the same order as always (time by time,
+        # sub-position by sub-position), so the result is bit-for-bit what it was, only with less overhead.
         lin = _TO_LINEAR
-        acc = [[0.0, 0.0, 0.0] for _ in range(n)]
+        ra, ga, ba = [0.0] * n, [0.0] * n, [0.0] * n
         for tt in times:
             fine = _compute(effect, color, brightness, speed, n * sub, tt, offset)
-            for i in range(n):
-                a = acc[i]
-                for c in fine[i * sub:(i + 1) * sub]:
-                    a[0] += lin[c[0]]
-                    a[1] += lin[c[1]]
-                    a[2] += lin[c[2]]
+            if sub == 1:
+                for i, (r, g, b) in enumerate(fine[:n]):
+                    ra[i] += lin[r]
+                    ga[i] += lin[g]
+                    ba[i] += lin[b]
+            else:
+                for i in range(n):
+                    j = i * sub
+                    for r, g, b in fine[j:j + sub]:
+                        ra[i] += lin[r]
+                        ga[i] += lin[g]
+                        ba[i] += lin[b]
         w = len(times) * sub
-        return [(_to_srgb(a[0] / w), _to_srgb(a[1] / w), _to_srgb(a[2] / w)) for a in acc]
+        return [(_to_srgb(r / w), _to_srgb(g / w), _to_srgb(b / w)) for r, g, b in zip(ra, ga, ba)] * copies
     return _compute(effect, color, brightness, speed, n, t, offset)
+
+
+def _hue255(h: float) -> tuple:
+    """[c * 255 for c in colorsys.hsv_to_rgb(h, 1, 1)], with the same arithmetic, without the general case."""
+    i = int(h * 6.0)
+    f = (h * 6.0) - i
+    q, t = 1.0 * (1.0 - 1.0 * f), 1.0 * (1.0 - 1.0 * (1.0 - f))
+    i %= 6
+    rgb = ((1.0, t, 0.0), (q, 1.0, 0.0), (0.0, 1.0, t), (0.0, q, 1.0), (t, 0.0, 1.0), (1.0, 0.0, q))[i]
+    return (rgb[0] * 255, rgb[1] * 255, rgb[2] * 255)
+
+
+def _uniform(effect: str) -> bool:
+    """True for effects that light every LED the same colour at any moment."""
+    if effect in CUSTOM_PRESETS:
+        return CUSTOM_PRESETS[effect].get("motion") in ("Breathe", "Cycle")
+    return effect in ("Breathing", "Color Cycle", "Static", "Off")
 
 
 def _compute(effect: str, color, brightness: int, speed: int, n: int, t: float,
@@ -1669,7 +1697,10 @@ def _compute(effect: str, color, brightness: int, speed: int, n: int, t: float,
     f = 0.1 + max(0, min(100, speed)) / 100.0 * 1.4  # 0.1 .. 1.5 Hz-ish
 
     def scale(rgb, k=1.0):
-        return tuple(int(max(0, min(255, round(c * b * k)))) for c in rgb)
+        r, g, bl = rgb[0] * b * k, rgb[1] * b * k, rgb[2] * b * k      # same maths as always, unrolled
+        r, g, bl = round(r), round(g), round(bl)
+        return (0 if r < 0 else 255 if r > 255 else r, 0 if g < 0 else 255 if g > 255 else g,
+                0 if bl < 0 else 255 if bl > 255 else bl)
 
     if effect == "Off":
         return [(0, 0, 0)] * n
@@ -1683,8 +1714,7 @@ def _compute(effect: str, color, brightness: int, speed: int, n: int, t: float,
         return [scale([c * 255 for c in colorsys.hsv_to_rgb(h, 1, 1)])] * n
     if effect == "Rainbow Wave":
         base = t * f * 0.25 + offset
-        return [scale([c * 255 for c in colorsys.hsv_to_rgb((base + i / n) % 1.0, 1, 1)])
-                for i in range(n)]
+        return [scale(_hue255((base + i / n) % 1.0)) for i in range(n)]
     if effect in PRESET_EFFECTS:
         return [scale(c) for c in _preset(effect, n, t * (0.35 + f), offset)]
     return [scale(color)] * n  # Static
@@ -1732,8 +1762,8 @@ def _rnd(a: float, b: float = 0.0) -> float:
 
 
 def _mix(a, b, k):
-    k = max(0.0, min(1.0, k))
-    return tuple(a[i] + (b[i] - a[i]) * k for i in range(3))
+    k = 0.0 if k < 0.0 else 1.0 if k > 1.0 else k
+    return (a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k)
 
 
 def _smooth(x: float) -> float:
@@ -1889,7 +1919,7 @@ class LightingEngine(threading.Thread):
     IDLE_HZ = 4          # ticks per second while nothing animates and nothing changed
 
     def __init__(self, log, on_disconnect=lambda: None):
-        super().__init__(daemon=True)
+        super().__init__(daemon=True, name="lighting")
         self._wake_evt = threading.Event()   # set by any change, so an idling loop runs its next tick at once
         self._dirty = True
         self._paused = False
