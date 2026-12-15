@@ -14,6 +14,12 @@
     OVERLAY_IDLE_MS; switching the overlay on brings the fast polling back at once
   - in the tray the overlay still follows the game but skips drawing the preview
   - closing writes any pending settings change straight away
+  - the once-a-second page refreshes only reconfigure a widget when a value changed (setw, Slider.set), since
+    CustomTkinter redraws a widget on every configure() even with the same values
+  - CustomTkinter's own background timers (light/dark check, screen scaling check) are slowed down
+  - the stall watchdog ticks every STALL_MS while the window shows and every STALL_HIDDEN_MS in the tray
+  - the live previews run at 30 frames a second (ANIM_MS) and number count-ups at 30 too
+  - the Monitor page's big chart draws the same picture at the same size, just cheaper
 
 Most checks run on stand-ins for the window (no screen needed). The real-app check builds Central RGB on the
 simulated hardware the way tests/harness.py does; it runs on Linux with a display (xvfb-run) or when
@@ -287,6 +293,109 @@ class ClosingWritesSettings(unittest.TestCase):
         cr.App.on_close(app)
         app.settings.flush.assert_called()
         app._confirm_quit.assert_called_once()
+
+
+class CountingWidget:
+    """Records configure() calls; cget() returns the current option values."""
+
+    def __init__(self, **opts):
+        self.opts, self.calls = dict(opts), []
+
+    def cget(self, k):
+        return self.opts[k]
+
+    def configure(self, **kw):
+        self.calls.append(kw)
+        self.opts.update(kw)
+
+
+@unittest.skipIf(cr is None, "needs tkinter/customtkinter")
+class OnlyChangedValuesAreSet(unittest.TestCase):
+    def test_same_values_make_no_configure_call(self):
+        w = CountingWidget(text="42 °C", text_color="#fff")
+        self.assertFalse(cr.setw(w, text="42 °C", text_color="#fff"))
+        self.assertEqual(w.calls, [])
+
+    def test_only_the_changed_option_is_sent(self):
+        w = CountingWidget(text="42 °C", text_color="#fff")
+        self.assertTrue(cr.setw(w, text="43 °C", text_color="#fff"))
+        self.assertEqual(w.calls, [{"text": "43 °C"}])
+
+    def test_unknown_option_is_still_set(self):
+        class NoCget(CountingWidget):
+            def cget(self, k):
+                raise ValueError(k)
+        w = NoCget()
+        self.assertTrue(cr.setw(w, text="x"))
+        self.assertEqual(w.calls, [{"text": "x"}])
+
+    def test_timers_are_slower_and_safe(self):
+        self.assertEqual(cr.ANIM_MS, 33)
+        self.assertGreaterEqual(cr.CTK_APPEARANCE_MS, 500)
+        self.assertLessEqual(cr.CTK_SCALING_MS, 1000)            # moving to another screen still rescales soon
+        self.assertLess(cr.STALL_MS, 150)                         # still catches a 150 ms pause while showing
+        self.assertGreater(cr.STALL_HIDDEN_MS, cr.STALL_MS)
+        import springs
+        self.assertEqual(springs.COUNT_FRAME_MS, 33)
+
+    def test_ctk_trackers_slowed(self):
+        a, b = cr.ctk.AppearanceModeTracker.update_loop_interval, cr.ctk.ScalingTracker.update_loop_interval
+        try:
+            cr.quiet_ctk_trackers()
+            self.assertEqual(cr.ctk.AppearanceModeTracker.update_loop_interval, cr.CTK_APPEARANCE_MS)
+            self.assertEqual(cr.ctk.ScalingTracker.update_loop_interval, cr.CTK_SCALING_MS)
+        finally:
+            cr.ctk.AppearanceModeTracker.update_loop_interval, cr.ctk.ScalingTracker.update_loop_interval = a, b
+
+    def test_stall_tick_slows_down_in_the_tray(self):
+        for hidden, want in ((False, cr.STALL_MS), (True, cr.STALL_HIDDEN_MS)):
+            after = []
+            app = SimpleNamespace(_last_tick=0.0, _stall_pending=None, selftest=None, _hidden=lambda h=hidden: h,
+                                  _hidden_flag=hidden, after=lambda ms, fn: after.append(ms), log=lambda *a: None,
+                                  _stall_tick=None)
+            cr.App._stall_tick(app)
+            self.assertEqual(after, [want], hidden)
+
+
+@unittest.skipUnless(cr is not None and _gui_available(), "needs a display (run under xvfb-run) or CENTRALRGB_GUI_TESTS=1")
+class WidgetsSkipSameValues(unittest.TestCase):
+    def setUp(self):
+        self.root = cr.ctk.CTk()
+
+    def tearDown(self):
+        self.root.destroy()
+
+    def test_slider_set_to_the_same_value_does_not_redraw(self):
+        sl = cr.Slider(self.root, from_=0, to=100)
+        sl.set(40)
+        with mock.patch.object(cr.ctk.CTkSlider, "_draw") as draw:
+            sl.set(40)
+            draw.assert_not_called()
+            sl.set(41)
+            draw.assert_called()
+        self.assertEqual(sl.get(), 41)
+
+    def test_label_with_same_text_does_not_redraw(self):
+        lab = cr.ctk.CTkLabel(self.root, text="a")
+        real = cr.ctk.CTkLabel.configure
+        with mock.patch.object(cr.ctk.CTkLabel, "configure", autospec=True, side_effect=real) as conf:
+            cr.setw(lab, text="a")
+            conf.assert_not_called()
+            cr.setw(lab, text="b")
+            conf.assert_called_once()
+        self.assertEqual(lab.cget("text"), "b")
+
+    def test_big_chart_draws_at_its_size(self):
+        sp = cr.Sparkline(self.root, height=200)
+        sp.pack(fill="x")
+        self.root.geometry("600x260")
+        self.root.update()
+        sp.grid_lines = True
+        vals = [10 + (i * 7) % 30 for i in range(60)]
+        sp.set_multi([(vals, cr.CYAN), ([v / 2 for v in vals], cr.PURPLE)], vmax=50)
+        self.assertEqual((sp._img.width(), sp._img.height()), (sp.winfo_width(), sp.winfo_height()))
+        sp.set_multi([([0, 0, 0], cr.CYAN)], vmax=50)          # a flat line at the bottom still draws
+        sp.set_multi([([60, 60], cr.CYAN)], vmax=50)            # above the top is clamped, not an error
 
 
 def _app_check():

@@ -149,7 +149,7 @@ class LightingPageCallsLess(unittest.TestCase):
             _run(app, 1, t0=1000.0 + i * cr.ANIM_MS / 1000)
             per_frame.append(sum(len(t.shown) for _, t in moving) - before)
         for _, t in moving:
-            self.assertEqual(len(t.shown), 4)                           # every TILE_EVERY-th frame (~12 fps)
+            self.assertEqual(len(t.shown), 4)                           # every TILE_EVERY-th frame (~10 fps)
         self.assertLess(max(per_frame), len(moving))                    # never all of them on one frame
 
     def test_still_tiles_draw_once(self):

@@ -10,6 +10,10 @@
 Monitor tick cost: slow extras (process count, CPU clock, disk usage) refresh on a slower cadence,
 while the live readings stay per tick, and snapshot() keeps its shape.
 
+LibreHardwareMonitor reads: drives, network, PSU and RAM are asked for new readings only every
+SLOW_HW_INTERVAL seconds (their last readings are reused in between), while CPU, GPU, motherboard / fan chips
+and anything with a fan control in it are read fresh every time, so the fan rules see every new temperature.
+
 Run from the repo root:  python -m unittest discover tests
 """
 import sys
@@ -109,6 +113,92 @@ class TickCostTests(unittest.TestCase):
         again = self.mon.snapshot()
         self.assertNotIn(-1, again["hist"]["cpu_load"])
         self.assertEqual(again["metrics"]["procs"], 123)
+
+
+class FakeSensor:
+    def __init__(self, ident, stype, name, value, control=None):
+        self.Identifier, self.SensorType, self.Name, self.Value = ident, stype, name, value
+        self.Min = self.Max = value
+        self.Control = control
+
+
+class FakeHardware:
+    """Stands in for a LibreHardwareMonitor IHardware: counts Update() calls and bumps its readings."""
+
+    def __init__(self, ident, hw_type, name, sensors, sub=()):
+        self.Identifier, self.HardwareType, self.Name = ident, hw_type, name
+        self.Sensors, self.SubHardware = sensors, list(sub)
+        self.updates = 0
+
+    def Update(self):
+        self.updates += 1
+        for s in self.Sensors:
+            if s.Value is not None and s.SensorType != "Control":
+                s.Value += 1.0
+
+
+class LhmSlowHardware(unittest.TestCase):
+    def setUp(self):
+        self.cpu = FakeHardware("/cpu/0", "Cpu", "CPU", [FakeSensor("/cpu/0/t/0", "Temperature", "CPU Package", 50.0)])
+        self.gpu = FakeHardware("/gpu/0", "GpuNvidia", "GPU", [FakeSensor("/gpu/0/t/0", "Temperature", "GPU Core", 40.0)])
+        chip = FakeHardware("/lpc/0", "SuperIO", "Fan chip",
+                            [FakeSensor("/lpc/0/fan/0", "Fan", "Fan #1", 900.0),
+                             FakeSensor("/lpc/0/control/0", "Control", "Fan #1", 50.0, control=object())])
+        self.board = FakeHardware("/mb", "Motherboard", "Board", [], sub=[chip])
+        self.chip = chip
+        self.disk = FakeHardware("/nvme/0", "Storage", "SSD", [FakeSensor("/nvme/0/t/0", "Temperature", "Temp", 30.0)])
+        self.net = FakeHardware("/nic/0", "Network", "Ethernet", [FakeSensor("/nic/0/l/0", "Load", "Use", 1.0)])
+        self.psu_fan = FakeHardware("/psu/0", "Psu", "PSU",
+                                    [FakeSensor("/psu/0/control/0", "Control", "PSU fan", 40.0, control=object())])
+        self.b = hwm.LHMBackend(log=lambda *a: None)
+        self.b.computer = SimpleNamespace(Hardware=[self.cpu, self.gpu, self.board, self.disk, self.net, self.psu_fan])
+        self.clock = [1000.0]
+
+    def read(self):
+        with mock.patch.object(hwm.time, "monotonic", lambda: self.clock[0]):
+            return self.b.read()
+
+    def value(self, rows, sid):
+        return next(r["value"] for r in rows if r["id"] == sid)
+
+    def test_fan_hardware_is_read_every_time(self):
+        for _ in range(5):
+            self.read()
+            self.clock[0] += 1.0
+        self.assertEqual((self.cpu.updates, self.gpu.updates, self.board.updates, self.chip.updates), (5, 5, 5, 5))
+
+    def test_new_cpu_temperature_every_read(self):
+        temps = []
+        for _ in range(3):
+            temps.append(self.value(self.read(), "/cpu/0/t/0"))
+            self.clock[0] += 1.0
+        self.assertEqual(temps, [51.0, 52.0, 53.0])
+
+    def test_drives_and_network_only_every_slow_interval(self):
+        for _ in range(int(hwm.SLOW_HW_INTERVAL) * 2):           # 10 reads, one a second
+            rows = self.read()
+            self.clock[0] += 1.0
+        self.assertEqual(self.disk.updates, 2)
+        self.assertEqual(self.net.updates, 2)
+        self.assertIn("/nvme/0/t/0", {r["id"] for r in rows})       # still listed between refreshes
+
+    def test_reused_readings_keep_their_values_and_shape(self):
+        first = self.read()
+        self.clock[0] += 1.0
+        second = self.read()
+        self.assertEqual([r["id"] for r in first], [r["id"] for r in second])
+        self.assertEqual(self.value(second, "/nvme/0/t/0"), self.value(first, "/nvme/0/t/0"))
+        second[[r["id"] for r in second].index("/nvme/0/t/0")]["value"] = -1   # a caller changing its copy
+        self.clock[0] += 1.0
+        self.assertEqual(self.value(self.read(), "/nvme/0/t/0"), 31.0)
+
+    def test_hardware_with_a_fan_control_is_never_left_stale(self):
+        for _ in range(4):
+            self.read()
+            self.clock[0] += 1.0
+        self.assertEqual(self.psu_fan.updates, 4)
+        self.assertIn("/psu/0/control/0", self.b.controls)
+        self.assertIn("/lpc/0/control/0", self.b.controls)
 
 
 if __name__ == "__main__":
